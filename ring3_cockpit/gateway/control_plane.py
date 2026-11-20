@@ -1834,6 +1834,17 @@ class ControlPlane(V21ControlPlaneMixin):
         self._idempotent_receipts: dict[str, dict[str, Any]] = {}
         self._idempotency_order: list[str] = []
         self._max_idempotent_receipts = 4_096
+        # V2.7: the envelope reports the workspace the operator is actually
+        # using.  Hardcoding ``"PAPER"`` made a live-elevated session look like
+        # a paper one in every payload it fetched.
+        self._workspace_mode: str = "PAPER"
+        # V2.7 (PART 3.5): a best-effort journal/WAL write used to fail in total
+        # silence, so an operator could not distinguish a durable workspace from
+        # one whose disk was full.  Every swallowed persistence failure is
+        # counted here and published on ``journal_snapshot``; control flow is
+        # unchanged -- a failed write is still best effort wherever it was.
+        self.persist_errors: int = 0
+        self.last_persist_error: str | None = None
         # ------------------------------------------------------------------
         # V1.8 (PART 3.1): crash-safe atomic state journal.
         # The journal is the only durable surface for logbook entries, saved
@@ -3150,6 +3161,21 @@ class ControlPlane(V21ControlPlaneMixin):
     # ------------------------------------------------------------------
     # V1.8 (PART 3.1): crash-safe atomic state journal helpers
     # ------------------------------------------------------------------
+    def _record_persist_error(self, exc: BaseException) -> None:
+        """Count one swallowed journal/WAL write failure (never raises).
+
+        ``ControlPlane`` keeps every persistence write best-effort, so a full
+        disk, a locked SQLite WAL or a rolled-back transaction used to be
+        invisible.  The counters are the honest surface for that: the write
+        still does not fail the request, but ``journal_snapshot`` now reports
+        that durability degraded instead of claiming a clean journal.
+        """
+        try:
+            self.persist_errors = int(getattr(self, "persist_errors", 0)) + 1
+            self.last_persist_error = f"{type(exc).__name__}: {exc}"[:400]
+        except Exception:  # pragma: no cover - accounting cannot break a write path
+            pass
+
     def _journal_load(self) -> dict[str, Any]:
         journal = getattr(self, "state_journal", None)
         if journal is None:
@@ -3157,6 +3183,8 @@ class ControlPlane(V21ControlPlaneMixin):
         try:
             state = journal.load()
         except Exception:
+            # A read failure is not a persistence failure: nothing was written,
+            # so it is deliberately *not* counted in ``persist_errors``.
             return {}
         return dict(state) if isinstance(state, Mapping) else {}
 
@@ -3229,7 +3257,8 @@ class ControlPlane(V21ControlPlaneMixin):
                     journal.update(entity_memory=state)
             else:
                 journal.update(entity_memory=state)
-        except Exception:
+        except Exception as exc:
+            self._record_persist_error(exc)
             return
 
     def _journal_save_episodic_memory(self) -> None:
@@ -3256,7 +3285,8 @@ class ControlPlane(V21ControlPlaneMixin):
             else:
                 journal.update(episodic_memory=state)
             store.mark_clean()
-        except Exception:
+        except Exception as exc:
+            self._record_persist_error(exc)
             return
 
     def _journal_append(self, section: str, entry: Mapping[str, Any]) -> None:
@@ -3265,7 +3295,8 @@ class ControlPlane(V21ControlPlaneMixin):
             return
         try:
             journal.append(section, dict(entry))
-        except Exception:
+        except Exception as exc:
+            self._record_persist_error(exc)
             return
 
     def _journal_clear(self, section: str) -> None:
@@ -3274,7 +3305,8 @@ class ControlPlane(V21ControlPlaneMixin):
             return
         try:
             journal.clear_section(section)
-        except Exception:
+        except Exception as exc:
+            self._record_persist_error(exc)
             return
 
     def _journal_reset(self) -> dict[str, Any]:
@@ -3306,7 +3338,8 @@ class ControlPlane(V21ControlPlaneMixin):
             }
         try:
             state = journal.reset()
-        except Exception:
+        except Exception as exc:
+            self._record_persist_error(exc)
             return {
                 "journal": False,
                 "journal_path": "",
@@ -3355,6 +3388,11 @@ class ControlPlane(V21ControlPlaneMixin):
             "entity_memory_entities": int(
                 self._journal_restored.get("entity_memory_entities", 0)
             ),
+            # V2.7 (PART 3.5): durability is observable, not assumed.  A journal
+            # write that failed best-effort is counted here with the last error,
+            # so an operator can tell "persisted" from "silently degraded".
+            "persist_errors": int(getattr(self, "persist_errors", 0)),
+            "last_persist_error": getattr(self, "last_persist_error", None),
         }
 
     # ------------------------------------------------------------------
@@ -3653,7 +3691,12 @@ class ControlPlane(V21ControlPlaneMixin):
             return None
         reserved = 0
         try:
-            rows = getattr(self.outbox, "reservations", None)
+            # V2.7: ``CrashAtomicOutbox`` exposes the live holds through
+            # ``open_reservations()``.  Asking for a non-existent
+            # ``reservations()`` attribute silently answered [] here, so the
+            # pending holds were never deducted and free margin looked
+            # unlimited while the outbox was fully committed.
+            rows = getattr(self.outbox, "open_reservations", None)
             rows = rows() if callable(rows) else []
             for row in rows:
                 row_silo = str(getattr(row, "silo", "") or "")
@@ -3806,9 +3849,28 @@ class ControlPlane(V21ControlPlaneMixin):
         # the Ring 0 convention instead of rounding through a float.
         _bps_scaled = int(round(max(0.0, request.expected_gross_bps) * 1_000_000))
         _bps_denominator = 10_000 * 1_000_000
-        realized_net_micros = (
+        gross_net_micros = (
             notional_micros * _bps_scaled + _bps_denominator // 2
         ) // _bps_denominator
+        # V2.7: a paper fill that ignores the cost floor is a fabricated edge.
+        # ``sec_018`` Law 4 charges the full statutory/fee/spread drag before a
+        # trade counts, so the reported net has to pay it too -- and may go
+        # negative when ``expected_gross_bps`` cannot clear the floor.
+        _floor_bps = float(getattr(self.cost_floor(request.silo), "round_trip_cost_bps", 0.0) or 0.0)
+        _cost_scaled = int(round(max(0.0, _floor_bps) * 1_000_000))
+        cost_drag_micros = (
+            notional_micros * _cost_scaled + _bps_denominator // 2
+        ) // _bps_denominator
+        with contextlib.suppress(Exception):
+            cost_drag_micros = max(
+                cost_drag_micros,
+                int(
+                    statutory_cost_engine.breakdown(
+                        request.silo, int(notional_micros)
+                    ).total_micros
+                ),
+            )
+        realized_net_micros = int(gross_net_micros - cost_drag_micros)
 
         try:
             reserve_started_ns = time.perf_counter_ns()
@@ -6925,9 +6987,32 @@ class ControlPlane(V21ControlPlaneMixin):
         grounding = self._seal_grounding(
             symbol, frame_metrics, thesis, artifact_kind="terminal_quote"
         )
+        # V2.7: state where the numbers came from, and anchor on real ticks when
+        # this instrument actually has some.  A synthetic frame presented as
+        # observed market data is exactly the kind of ungrounded claim
+        # ``sec_018`` Law 3 forbids.
+        data_origin = "DETERMINISTIC_MODEL"
+        live_spot: float | None = None
+        aggregator = getattr(self, "live_bars", None) or getattr(
+            self, "bar_aggregator", None
+        )
+        if aggregator is not None:
+            for args in ((silo, symbol), (symbol,)):
+                try:
+                    candidate = aggregator.spot(*args)
+                except Exception:
+                    continue
+                if candidate is not None:
+                    live_spot = float(candidate)
+                    break
+        if live_spot is not None and math.isfinite(live_spot) and live_spot > 0.0:
+            data_origin = "LIVE_AGGREGATOR"
+        else:
+            live_spot = None
         return {
             "status": "GROUNDED",
             "page": "terminal",
+            "data_origin": data_origin,
             "symbol": symbol,
             "silo": silo,
             "asset_class": asset_class,
@@ -6935,6 +7020,7 @@ class ControlPlane(V21ControlPlaneMixin):
                 "last": last,
                 "mid": mid,
                 "reference": reference,
+                "spot": float(live_spot if live_spot is not None else last),
                 "session_change_bps": round(daily_change, 4),
                 "spread_bps": spread_bps,
             },
@@ -7138,9 +7224,14 @@ class ControlPlane(V21ControlPlaneMixin):
         """Wrap a V1.7 market payload in the standard deterministic envelope."""
         return enclose(
             dict(payload),
-            workspace_mode="PAPER",
+            workspace_mode=self._active_workspace_mode(),
             clean_slate_active=bool(getattr(self, "_clean_slate_active", False)),
         )
+
+    def _active_workspace_mode(self) -> str:
+        """The workspace the operator is currently in (``PAPER`` or ``LIVE``)."""
+        token = str(getattr(self, "_workspace_mode", "PAPER") or "PAPER").upper()
+        return token if token in {"PAPER", "LIVE"} else "PAPER"
 
     def instrument_catalog(
         self,
@@ -7408,6 +7499,9 @@ class ControlPlane(V21ControlPlaneMixin):
             self._logbook_entries.append(record)
         # V1.8: durably persist the entry so it survives a ControlPlane restart.
         self._journal_append("logbook", record)
+        # V2.7 (PART 3.6b): a settled record changes the performance row set, so
+        # the report cache is dropped at the event rather than hoped stale.
+        self._invalidate_analytics()
         return {
             "ok": True,
             "page": "logbook",
@@ -7657,17 +7751,10 @@ class ControlPlane(V21ControlPlaneMixin):
         pin = str(request.live_pin or "").strip()
         if not pin or not pin.isdigit():
             raise HTTPException(status_code=403, detail="LIVE_PIN_REJECTED")
-        try:
-            certificate = self.preflight_state()
-        except Exception:  # pragma: no cover - defensive
-            certificate = {}
-        failed_gates = int(certificate.get("failed_gates", 0) or 0)
-        preflight_ok = failed_gates == 0 and bool(
-            certificate.get("ready_for_live_cutover")
-            or certificate.get("passed")
-            or certificate.get("ready")
-            or certificate.get("ok")
-        )
+        # V2.7: authenticate *first*.  The 23-gate pre-flight mutates caches and
+        # probes every silo, so running it before the credential check turned an
+        # unauthenticated endpoint into a cheap CPU/latency amplifier (and let a
+        # brute-force loop drive the whole certificate on every guess).
         try:
             session = self.operator_auth().login_live(
                 request.username, request.password, pin
@@ -7682,10 +7769,23 @@ class ControlPlane(V21ControlPlaneMixin):
             ) from exc
         except OperatorAuthError as exc:
             raise HTTPException(status_code=401, detail="INVALID_CREDENTIALS") from exc
+        try:
+            certificate = self.preflight_state()
+        except Exception:  # pragma: no cover - defensive
+            certificate = {}
+        failed_gates = int(certificate.get("failed_gates", 0) or 0)
+        preflight_ok = failed_gates == 0 and bool(
+            certificate.get("ready_for_live_cutover")
+            or certificate.get("passed")
+            or certificate.get("ready")
+            or certificate.get("ok")
+        )
+        self._workspace_mode = "LIVE"
         return {
             "ok": True,
             "portal": "live",
             "workspace": session.workspace,
+            "workspace_mode": "LIVE",
             **session.to_dict(),
             "session_ttl_s": 1_800,
             "preflight_ok": preflight_ok,
@@ -8603,6 +8703,8 @@ class ControlPlane(V21ControlPlaneMixin):
 
     def auth_logout(self, session_token: str | None) -> dict[str, Any]:
         revoked = bool(self.operator_auth().revoke_session(session_token))
+        # V2.7: leaving the LIVE workspace returns the envelope to PAPER.
+        self._workspace_mode = "PAPER"
         return {"ok": True, "revoked": revoked}
 
     def auth_reset(self, request: AuthResetRequest | None = None) -> dict[str, Any]:
@@ -8672,6 +8774,16 @@ class ControlPlane(V21ControlPlaneMixin):
         self._cards.clear()
         self._card_sequence = 0
         self._kill_report = {}
+        # V2.7: a clean slate must also forget every cached answer.  Leaving
+        # these populated let a pre-reset preflight certificate, quant payload
+        # or idempotency receipt reappear inside the "fresh" workspace.
+        with self._state_lock:
+            self._idempotent_receipts.clear()
+            self._idempotency_order.clear()
+        self._preflight_cache.clear()
+        self._formal_cache = None
+        self._quant_cache = None
+        self._workspace_mode = "PAPER"
         logbook = self.logbook_clear()
         # V2.1: zero the lazily-built closed-loop components *before* the journal
         # is wiped, otherwise their in-memory rows would be written straight back
@@ -8731,6 +8843,9 @@ class ControlPlane(V21ControlPlaneMixin):
                 silo, micros, vault=request.vault
             )
         self._clean_slate_active = False
+        # V2.7 (PART 3.6b): fresh capital moves NAV, so a cached performance
+        # report must not survive the deposit.
+        self._invalidate_analytics()
         return {
             "ok": True,
             "workspace": "paper",
@@ -9034,47 +9149,57 @@ class ControlPlane(V21ControlPlaneMixin):
                             ),
                         },
                     )
-            self.registry.set_mode(
-                silo.silo_id,
-                request.mode,
-                operator=request.operator,
-                confirm_live=request.confirm_live,
-                now_ns=time.time_ns(),
-            )
-            updated.append("mode")
+        # V2.7 (PART 4.5): the mutation itself runs under the shared state lock
+        # like every other control-plane write.  A concurrent reset or paper
+        # order could otherwise interleave between the fee/tax writes and the
+        # daily-loss stop, leaving the broker state and the firewall disagreeing.
+        # Validation and the pre-flight certificate stay *outside* the lock: a
+        # slow gate must never block the order path.
+        with self._state_lock:
+            if request.mode is not None:
+                self.registry.set_mode(
+                    silo.silo_id,
+                    request.mode,
+                    operator=request.operator,
+                    confirm_live=request.confirm_live,
+                    now_ns=time.time_ns(),
+                )
+                updated.append("mode")
 
-        for name in (
-            "maker_fee_bps",
-            "taker_fee_bps",
-            "statutory_tax_bps",
-            "spread_bps",
-        ):
-            value = getattr(request, name)
-            if value is not None:
-                setattr(state, name, float(value))
-                updated.append(name)
+            for name in (
+                "maker_fee_bps",
+                "taker_fee_bps",
+                "statutory_tax_bps",
+                "spread_bps",
+            ):
+                value = getattr(request, name)
+                if value is not None:
+                    setattr(state, name, float(value))
+                    updated.append(name)
 
-        if request.max_daily_loss_micros is not None:
-            state.max_daily_loss_micros = int(request.max_daily_loss_micros)
-            self.firewall.set_daily_loss_stop(
-                silo.silo_id, int(request.max_daily_loss_micros)
-            )
-            # If the operator lowers the stop below today's realised loss, lock
-            # the silo immediately rather than waiting for the next fill.
-            if self.firewall.daily_loss_exceeded(silo.silo_id):
-                self.firewall.record_realized_pnl(silo.silo_id, 0)
-            updated.append("max_daily_loss_micros")
+            if request.max_daily_loss_micros is not None:
+                state.max_daily_loss_micros = int(request.max_daily_loss_micros)
+                self.firewall.set_daily_loss_stop(
+                    silo.silo_id, int(request.max_daily_loss_micros)
+                )
+                # If the operator lowers the stop below today's realised loss, lock
+                # the silo immediately rather than waiting for the next fill.
+                if self.firewall.daily_loss_exceeded(silo.silo_id):
+                    self.firewall.record_realized_pnl(silo.silo_id, 0)
+                updated.append("max_daily_loss_micros")
 
-        if request.allocation is not None:
-            state.allocation = dict(request.allocation)
-            updated.append("allocation")
+            if request.allocation is not None:
+                state.allocation = dict(request.allocation)
+                updated.append("allocation")
 
-        state.updated_at_ns = time.time_ns()
+            state.updated_at_ns = time.time_ns()
+            broker_row = self.broker_state(silo.silo_id)
+            cost_floor = state.cost_floor(silo.silo_id).to_dict()
         return {
             "updated": updated,
             "silo": silo.silo_id,
-            "broker": self.broker_state(silo.silo_id),
-            "effective_cost_floor": state.cost_floor(silo.silo_id).to_dict(),
+            "broker": broker_row,
+            "effective_cost_floor": cost_floor,
             "zero_restart": True,
         }
 
@@ -9082,54 +9207,60 @@ class ControlPlane(V21ControlPlaneMixin):
         slot_key = str(request.system)
         slot = self._llm[slot_key]
         updated: list[str] = []
+        # V2.7 (PART 4.5): one shared LLM slot table, so a concurrent settings
+        # probe or budget read must never observe a half-applied patch.
+        with self._state_lock:
+            for name in ("provider", "model", "base_url"):
+                value = getattr(request, name)
+                if value is not None:
+                    setattr(slot, name, str(value))
+                    updated.append(name)
+            if is_live_enabled():
+                # V2.5: a live operator cannot select another model id; any value
+                # posted to the control surface is overridden to hy4-flash-free.
+                slot.model = ALLOWED_MODEL
+                if "model" not in updated:
+                    updated.append("model")
+            if request.timeout_ms is not None:
+                slot.timeout_ms = int(request.timeout_ms)
+                updated.append("timeout_ms")
+            if request.daily_spend_cap_usd is not None:
+                slot.daily_spend_cap_usd = float(request.daily_spend_cap_usd)
+                updated.append("daily_spend_cap_usd")
+                if self.token_ledger is not None and hasattr(
+                    self.token_ledger, "set_daily_cap"
+                ):
+                    self.token_ledger.set_daily_cap(float(request.daily_spend_cap_usd))
+                    updated.append("daily_cap_usd")
 
-        for name in ("provider", "model", "base_url"):
-            value = getattr(request, name)
-            if value is not None:
-                setattr(slot, name, str(value))
-                updated.append(name)
-        if is_live_enabled():
-            # V2.5: a live operator cannot select another model id; any value
-            # posted to the control surface is overridden to hy4-flash-free.
-            slot.model = ALLOWED_MODEL
-            if "model" not in updated:
-                updated.append("model")
-        if request.timeout_ms is not None:
-            slot.timeout_ms = int(request.timeout_ms)
-            updated.append("timeout_ms")
-        if request.daily_spend_cap_usd is not None:
-            slot.daily_spend_cap_usd = float(request.daily_spend_cap_usd)
-            updated.append("daily_spend_cap_usd")
-            if self.token_ledger is not None and hasattr(
-                self.token_ledger, "set_daily_cap"
-            ):
-                self.token_ledger.set_daily_cap(float(request.daily_spend_cap_usd))
-                updated.append("daily_cap_usd")
+            if request.api_key is not None:
+                raw = request.api_key.get_secret_value()
+                if not raw:
+                    raise HTTPException(
+                        status_code=422, detail="api_key must be non-empty"
+                    )
+                metadata = self.key_vault.put(f"llm.system{slot_key}", raw)
+                slot.api_key_masked = metadata["masked"]
+                slot.api_key_set = True
+                updated.append("api_key")
+                # ``raw`` / ``metadata`` never enter the response or a log record.
+                del raw
 
-        if request.api_key is not None:
-            raw = request.api_key.get_secret_value()
-            if not raw:
-                raise HTTPException(status_code=422, detail="api_key must be non-empty")
-            metadata = self.key_vault.put(f"llm.system{slot_key}", raw)
-            slot.api_key_masked = metadata["masked"]
-            slot.api_key_set = True
-            updated.append("api_key")
-            # ``raw`` / ``metadata`` never enter the response or a log record.
-            del raw
-
-        slot.updated_at_ns = time.time_ns()
-        self.llm_budget_usd = sum(
-            configured.daily_spend_cap_usd for configured in self._llm.values()
-        )
-        return {
-            "updated": updated,
-            "system": int(slot_key),
-            "config": slot.to_dict(),
-            "budget": (
+            slot.updated_at_ns = time.time_ns()
+            self.llm_budget_usd = sum(
+                configured.daily_spend_cap_usd for configured in self._llm.values()
+            )
+            config = slot.to_dict()
+            budget = (
                 self.token_ledger.snapshot()
                 if self.token_ledger is not None
                 else None
-            ),
+            )
+        return {
+            "updated": updated,
+            "system": int(slot_key),
+            "config": config,
+            "budget": budget,
             "write_only_credentials": True,
             "zero_restart": True,
         }
@@ -9233,8 +9364,9 @@ class ControlPlane(V21ControlPlaneMixin):
                 updated_ns=now,
                 detail=f"GLOBAL_KILL_SWITCH: {request.reason}",
             )
-        except Exception:  # pragma: no cover - journal outage is reported
+        except Exception as exc:  # pragma: no cover - journal outage is reported
             durable_flushed = False
+            self._record_persist_error(exc)
         # Audit publication is deliberately after the measured window: a cold
         # NATS/file handle must not lengthen the emergency preemption path.
         try:

@@ -175,6 +175,11 @@ class PerformanceAnalytics:
         del reason  # documented for operators, deliberately not in any payload
         return self.cache_clear()
 
+    def reset(self) -> dict[str, int]:
+        """Alias for :meth:`cache_clear` (the clean-slate funnel's naming)."""
+
+        return self.cache_clear()
+
     @staticmethod
     def _rows_revision(rows: Sequence[Any]) -> str | None:
         """Cheap, order-sensitive content revision of the *raw* input rows.
@@ -415,6 +420,13 @@ class PerformanceAnalytics:
         if start <= 0.0:
             return None
         total_return = (end - start) / start
+        if total_return <= -1.0:
+            # A wiped-out (or worse-than-wiped-out, e.g. a negative NAV booked by
+            # a ledger repair) curve has no annualised return: ``(1 + r) ** (1/years)``
+            # with a non-positive base is a *complex* number in Python, which then
+            # raises ``TypeError`` inside ``json.dumps`` and turns a metrics read
+            # into an HTTP 500.  The honest answer is "not computable".
+            return None
         span_ns = max(1, int(curve[-1]["start_utc_ns"]) - int(curve[0]["start_utc_ns"]))
         years = span_ns / (365.0 * 86_400.0 * _NS_PER_SECOND)
         if years <= 0.0:

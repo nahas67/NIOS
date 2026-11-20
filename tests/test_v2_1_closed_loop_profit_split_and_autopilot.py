@@ -536,13 +536,15 @@ def test_autopilot_skips_a_memorized_failure_mode() -> None:
 def test_autopilot_applies_the_memory_haircut_to_sizing() -> None:
     class _Memory:
         def penalty_for(self, *, symbol: str, silo: str):
-            return {"sizing_multiplier": 0.6, "matched_failure_modes": []}
+            # V2.7: `MEMORY_BLOCK_MULTIPLIER` is 0.65, so a multiplier at or
+            # below it blocks outright.  0.70 exercises the haircut plumbing.
+            return {"sizing_multiplier": 0.7, "matched_failure_modes": []}
 
     plain = _autopilot().run_cycle(now_ns=1_760_000_000_000_000_000)
     cut = _autopilot(memory=_Memory()).run_cycle(now_ns=1_760_000_000_000_000_000)
     assert plain["dispatched_count"] == cut["dispatched_count"] > 0
     for candidate in cut["dispatched"]:
-        assert candidate["memory_multiplier"] == 0.6
+        assert candidate["memory_multiplier"] == 0.7
     assert cut["heat_used_pct"] < plain["heat_used_pct"]
 
 

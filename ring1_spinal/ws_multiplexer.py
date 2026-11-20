@@ -230,22 +230,30 @@ class _TradeWindow:
 
     def evict(self, cutoff_ns: int) -> None:
         while self.stamps and self.stamps[0] < cutoff_ns:
-            self.stamps.popleft()
-            price = self.prices.popleft()
-            qty = self.quantities.popleft()
-            side = self.sides.popleft()
-            ret = self.returns.popleft()
-            if side > 0.0:
-                self.buy_sum -= qty
-            else:
-                self.sell_sum -= qty
-            self.qty_sum -= qty
-            self.return_sum -= ret
-            self.return_sq_sum -= ret * ret
-            self.return_count -= 1
-            del price
+            self._drop_oldest()
         while self.cancels and self.cancels[0][0] < cutoff_ns:
             self.cancels.popleft()
+
+    def _drop_oldest(self) -> None:
+        """Remove the oldest sample and subtract its running-sum contribution.
+
+        Every accumulator in this window is a running total, so an element may
+        only leave the window through here.  Anything that pops a deque without
+        unwinding its contribution leaves the sums permanently inflated.
+        """
+        self.stamps.popleft()
+        self.prices.popleft()
+        qty = self.quantities.popleft()
+        side = self.sides.popleft()
+        ret = self.returns.popleft()
+        if side > 0.0:
+            self.buy_sum -= qty
+        else:
+            self.sell_sum -= qty
+        self.qty_sum -= qty
+        self.return_sum -= ret
+        self.return_sq_sum -= ret * ret
+        self.return_count -= 1
 
     def add_trade(
         self,
@@ -258,6 +266,15 @@ class _TradeWindow:
         ret = 0.0
         if self.last_price > 0.0 and price > 0.0:
             ret = math.log(price / self.last_price)
+        # A full window evicts its oldest sample *implicitly* when the deque
+        # hits ``maxlen``.  Under a burst (more than ``maxlen`` prints inside
+        # one 5 s window) that silent eviction left the evicted print's volume
+        # and return inside ``buy_sum``/``qty_sum``/``return_*`` forever, so OFI
+        # ratios and realised volatility drifted upward without bound.  Unwind
+        # the contribution *before* the append, while the deque still holds it.
+        maxlen = self.stamps.maxlen
+        if maxlen is not None and len(self.stamps) >= int(maxlen):
+            self._drop_oldest()
         self.stamps.append(int(ts_ns))
         self.prices.append(float(price))
         self.quantities.append(float(qty))
@@ -422,7 +439,7 @@ class SiloWebSocketMultiplexer:
         health.failure_streak += 1
         backoff = min(
             self.max_backoff_ms,
-            self.base_backoff_ms * (2.0 ** (health.failure_streak - 1)),
+            self.base_backoff_ms * (2.0 ** self._backoff_exponent(health)),
         )
         health.state = StreamState.RECONNECTING
         health.backoff_ms = float(backoff)
@@ -430,6 +447,16 @@ class SiloWebSocketMultiplexer:
         health.reconnects += 1
         health.dropped += 1
         del reason
+
+    @staticmethod
+    def _backoff_exponent(health: StreamHealth) -> int:
+        """Doublings for the current failure streak, capped before ``2.0 ** x``.
+
+        ``2.0 ** n`` raises ``OverflowError`` for ``n > 1023``, and an outage
+        that lasts long enough to accumulate a thousand drops must saturate at
+        ``max_backoff_ms`` rather than crash the frame path.
+        """
+        return max(0, min(int(health.failure_streak) - 1, 32))
 
     def poll_reconnects(self, now_ns: int | None = None) -> tuple[str, ...]:
         """Fire every due reconnect and reset that stream's sequence baseline.
@@ -533,10 +560,20 @@ class SiloWebSocketMultiplexer:
                     at_ns=recv_ns,
                     detail="stream awaiting exponential-backoff reconnect",
                 )
-                # Every frame that arrives while the stream is down extends the
-                # backoff.  A dead venue is never hammered at tick rate.
-                self._schedule_reconnect(
-                    health, recv_ns, "still-reconnecting"
+                # C6: an arriving frame must never push the deadline further
+                # out.  Re-scheduling here made ``next_reconnect_ns`` chase the
+                # tape: a venue that kept printing (even while a gap was being
+                # healed) pushed its own reconnect out by a widening backoff on
+                # every frame, so an *active* feed could never come back.  The
+                # frame is dropped and quarantined instead; the scheduled
+                # deadline and the ``reconnects`` counter stay put, and
+                # ``poll_reconnects`` remains their only writer.  Only the
+                # observational backoff ladder advances so Ring 3 can still see
+                # how bad the outage is.
+                health.failure_streak += 1
+                health.backoff_ms = min(
+                    self.max_backoff_ms,
+                    self.base_backoff_ms * (2.0 ** self._backoff_exponent(health)),
                 )
                 return FrameResult(
                     accepted=False,

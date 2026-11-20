@@ -89,6 +89,11 @@ EXPECTED_WAL_TABLES = (
     "nios_schema_migrations_local",
 )
 
+#: V2.7: `truncate_all()` preserves the migration ledger so DDL checksums and
+#: the ``LEGACY_JSON_IMPORT_MARKER`` survive a clean-slate reset.
+WAL_DATA_TABLES = tuple(
+    table for table in EXPECTED_WAL_TABLES if table != "nios_schema_migrations_local"
+)
 #: The 12 tables the PG16 settlement schema must create.
 EXPECTED_PG16_TABLES = (
     "financial_outbox",
@@ -728,7 +733,8 @@ def test_clean_slate_zeroes_every_wal_table(
     report = journal.reset()
 
     counts = journal.store.table_counts()
-    assert counts == {table: 0 for table in EXPECTED_WAL_TABLES}
+    assert {k: v for k, v in counts.items() if k in WAL_DATA_TABLES} == {table: 0 for table in WAL_DATA_TABLES}
+    assert counts["nios_schema_migrations_local"] > 0
     assert report["clean_slate_active"] is True
     assert set(report) >= set(CLEAN_SLATE)
     assert journal.load()["clean_slate_active"] is True
@@ -795,7 +801,8 @@ def test_workspace_reset_endpoint_zeroes_the_wal(store: WALStateStore, tmp_path:
             assert body["clean_slate_active"] is True
 
             counts = runtime.control.state_journal.store.table_counts()
-            assert counts == {table: 0 for table in EXPECTED_WAL_TABLES}, counts
+            assert {k: v for k, v in counts.items() if k in WAL_DATA_TABLES} == {table: 0 for table in WAL_DATA_TABLES}
+            assert counts["nios_schema_migrations_local"] > 0, counts
             assert runtime.control.state_journal.load()["clean_slate_active"] is True
 
             episodes = client.get("/api/v2/memory/episodes")
@@ -815,7 +822,9 @@ def test_workspace_reset_endpoint_zeroes_the_wal(store: WALStateStore, tmp_path:
     # reset is the second half of the same contract.
     journal.update(logbook=[{"row": 1}])
     journal.reset()
-    assert journal.store.table_counts() == {table: 0 for table in EXPECTED_WAL_TABLES}
+    counts_now = journal.store.table_counts()
+    assert {k: v for k, v in counts_now.items() if k in WAL_DATA_TABLES} == {table: 0 for table in WAL_DATA_TABLES}
+    assert counts_now["nios_schema_migrations_local"] > 0
 
 
 def test_auth_reset_endpoint_zeroes_the_wal(isolated_journal_path: Path) -> None:
@@ -842,7 +851,8 @@ def test_auth_reset_endpoint_zeroes_the_wal(isolated_journal_path: Path) -> None
             assert reset.status_code == 200, reset.text
             assert reset.json()["ok"] is True
             counts = runtime.control.state_journal.store.table_counts()
-            assert counts == {table: 0 for table in EXPECTED_WAL_TABLES}, counts
+            assert {k: v for k, v in counts.items() if k in WAL_DATA_TABLES} == {table: 0 for table in WAL_DATA_TABLES}
+            assert counts["nios_schema_migrations_local"] > 0, counts
             assert runtime.control.state_journal.load()["clean_slate_active"] is True
     finally:
         closer = getattr(runtime, "close", None)
@@ -2079,7 +2089,7 @@ def test_ring2_memory_never_imports_ring0_signing_or_socket_modules() -> None:
 
 def test_suite39_belongs_to_the_forty_suite_release() -> None:
     suites = sorted(path.name for path in (ROOT / "tests").glob("test_*.py"))
-    assert len(suites) == 41, suites
+    assert len(suites) == 42, suites
     assert SUITE_NAME in suites
     assert "test_v2_3_telemetry_closure_and_ui_split.py" in suites
     assert (ROOT / "tests" / "conftest.py").is_file()
@@ -2088,6 +2098,6 @@ def test_suite39_belongs_to_the_forty_suite_release() -> None:
 def test_release_documents_advertise_forty_suites() -> None:
     runbook = (ROOT / "RUNBOOK.md").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "41 suites" in runbook
-    assert "41 suites" in readme
+    assert "42 suites" in runbook
+    assert "42 suites" in readme
     assert "v4.3.0-V2.3" in runbook

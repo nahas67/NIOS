@@ -77,6 +77,7 @@ __all__ = [
     "WAL_PRAGMAS",
     "WAL_SCHEMA_VERSION",
     "WAL_TABLES",
+    "WAL_DATA_TABLES",
     "LEGACY_JSON_IMPORT_MARKER",
     "RESERVED_DOCUMENT_SECTION",
     "WALStateStore",
@@ -121,6 +122,16 @@ WAL_TABLES: tuple[str, ...] = (
     "nios_episodic_memory_local",
     "nios_working_memory_local",
     "nios_schema_migrations_local",
+)
+
+#: The six tables that hold **data**.  ``nios_schema_migrations_local`` is not
+#: one of them: it records the SHA-256 of every DDL body this file runs plus the
+#: legacy-import marker.  Those are facts about the *database*, not workspace
+#: state, so a clean slate must not erase them -- deleting the checksums would
+#: force a re-migration on the next open, and deleting the marker would let a
+#: stale monolithic JSON file be imported over the freshly zeroed workspace.
+WAL_DATA_TABLES: tuple[str, ...] = tuple(
+    table for table in WAL_TABLES if table != "nios_schema_migrations_local"
 )
 
 #: Reserved kv section carrying the document envelope (``saved_at_ns`` and the
@@ -332,6 +343,90 @@ def _migration_checksum(name: str, statements: Sequence[str]) -> str:
     """SHA-256 over the normalised migration body (name + one statement/line)."""
     body = name + "\n" + "\n".join(" ".join(statement.split()) for statement in statements)
     return _sha256_text(body)
+
+
+def _like_prefix(pattern: str) -> str:
+    r"""Escape a literal prefix for a ``LIKE ? ESCAPE '\'`` predicate.
+
+    Silo and series names carry ``_`` (``INDIA_ZERODHA_DHAN``) and ``_`` is a
+    ``LIKE`` wildcard, so an unescaped prefix matched a *set* of keys instead of
+    one namespace's rows.  ``\`` is escaped first: escaping ``%``/``_`` before it
+    would re-escape the backslashes this function just introduced.
+    """
+    escaped = (
+        str(pattern)
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+    return f"{escaped}%"
+
+
+def _coerce_utc_ns(value: Any, *, default: int = 0) -> int:
+    """Coerce an integer-nanosecond **or** ISO-8601 UTC token to exact int ns.
+
+    ``ts_utc`` reaches this store in both shapes: the PG16 row contract carries
+    an ISO-8601 string (``EpisodicEpisode.to_dict()``) while the integer sort
+    columns carry nanoseconds.  ``int("2026-01-01T00:00:00Z")`` is a
+    ``ValueError``, which used to reject a perfectly valid episode.
+    """
+    if isinstance(value, bool):
+        return int(default)
+    if isinstance(value, (int, float)):
+        number = int(value)
+        return number if number > 0 else int(default)
+    token = str(value or "").strip()
+    if not token:
+        return int(default)
+    try:
+        number = int(token)
+    except ValueError:
+        parsed = _iso_utc_to_ns(token)
+        return parsed if parsed > 0 else int(default)
+    return number if number > 0 else int(default)
+
+
+def _context_tag_list(tags: Any) -> list[str]:
+    """Normalise ``context_tags`` into the canonical ``list[str]`` shape.
+
+    ``EpisodicEpisode`` stores the tags as a **mapping** (``{"tags": [...],
+    "silo": ..., "symbol": ..., "topic": ...}``) because that is what an operator
+    decision carries, while the queryable column is a JSON array so
+    ``context_tags @> '["SILO:X"]'`` stays index-backed.  The ``tags`` list comes
+    first, then the key tags, then any other scalar value: deterministic, and
+    de-duplicated so one episode cannot report the same tag twice.
+    """
+    ordered: list[str] = []
+
+    def _push(raw: Any) -> None:
+        if raw is None or isinstance(raw, bool):
+            return
+        if isinstance(raw, (Mapping, list, tuple, set, frozenset)):
+            return
+        token = str(raw).strip()
+        if token and token not in ordered:
+            ordered.append(token)
+
+    ordered_keys = ("tags", "silo", "symbol", "topic", "strategy_id", "mission_id", "regime")
+    if isinstance(tags, Mapping):
+        raw_tags = tags.get("tags")
+        if isinstance(raw_tags, (list, tuple)):
+            for tag in raw_tags:
+                _push(tag)
+        elif raw_tags is not None:
+            _push(raw_tags)
+        for key in ordered_keys[1:]:
+            if key in tags:
+                _push(tags[key])
+        for key, value in sorted(tags.items(), key=lambda item: str(item[0])):
+            if str(key) in ordered_keys:
+                continue
+            _push(value)
+        return ordered
+    if isinstance(tags, (list, tuple)):
+        for tag in tags:
+            _push(tag)
+    return ordered
 
 
 def wal_store_path(base: str | os.PathLike[str]) -> Path:
@@ -840,7 +935,16 @@ class WALStateStore:
             return
         timeline = document.get("timeline")
         truths = document.get("truths")
+        # ``EntityMemoryGraph.snapshot()`` publishes the sealed checkpoint under
+        # the **singular** ``checkpoint`` key (a dict, or ``None`` before the
+        # first seal) while a compacted document may carry the plural list.  Only
+        # reading the plural shape left ``nios_memory_checkpoints_local`` empty
+        # for every checkpoint the graph actually sealed.
         checkpoints = document.get("checkpoints")
+        if checkpoints is None:
+            checkpoints = document.get("checkpoint")
+        if isinstance(checkpoints, Mapping):
+            checkpoints = [checkpoints]
         if isinstance(timeline, (list, tuple)):
             self._sync_timeline_tx(tx, timeline, now_ns=now_ns)
         else:
@@ -973,14 +1077,10 @@ class WALStateStore:
                 continue
             body = _canonical_json(dict(row))
             tags = row.get("context_tags")
-            tags_body = _canonical_json(
-                [str(tag) for tag in tags]
-                if isinstance(tags, (list, tuple))
-                else dict(tags or {})
-            )
+            tags_body = _canonical_json(_context_tag_list(tags))
             desired[episode_id] = (
                 episode_id,
-                _iso_utc_to_ns(row.get("ts_utc")),
+                _coerce_utc_ns(row.get("ts_utc")),
                 str(row.get("actor") or ""),
                 str(row.get("action_kind") or ""),
                 str(row.get("regime") or ""),
@@ -1038,7 +1138,7 @@ class WALStateStore:
             desired.append(
                 (
                     sequence,
-                    int(row.get("cutoff_ts_utc") or 0),
+                    _coerce_utc_ns(row.get("cutoff_ts_utc")),
                     int(row.get("event_count_compacted") or 0),
                     _canonical_json(row.get("compiled_truths") or {}),
                     str(row.get("checkpoint_sha256") or ""),
@@ -1162,13 +1262,24 @@ class WALStateStore:
 
     # ---------------------------------------------------------- episodic memory
     def append_episode(self, episode: Mapping[str, Any], *, now_ns: int | None = None) -> dict[str, Any]:
-        """Insert (or replace) one operator-decision episode."""
+        """Insert (or replace) one operator-decision episode.
+
+        ``ts_utc`` arrives as integer nanoseconds (a Ring 0 caller) **or** as the
+        ISO-8601 string ``EpisodicEpisode`` seals; both are accepted and coerced
+        to exact integer nanoseconds, because ``int("2026-...")`` used to raise on
+        a perfectly valid episode.
+
+        ``context_tags`` may be the operator **mapping** (``EpisodicEpisode``
+        carries ``{"tags": [...], "silo": ..., ...}``) or a plain sequence of
+        tags.  The projected column stores the canonical JSON of the normalised
+        tag list, while ``payload_json`` keeps the full mapping verbatim.
+        """
         record = dict(episode)
         episode_id = str(record.get("episode_id") or "").strip()
         if not episode_id:
             raise ValueError("EPISODE_ID_REQUIRED")
         tags = record.get("context_tags") or []
-        if not isinstance(tags, (list, tuple)):
+        if not isinstance(tags, (Mapping, list, tuple)):
             raise ValueError("EPISODE_CONTEXT_TAGS_NOT_SEQUENCE")
         body = _canonical_json(record)
         stamp = int(now_ns if now_ns is not None else _utc_now_ns())
@@ -1182,11 +1293,11 @@ class WALStateStore:
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     episode_id,
-                    int(record.get("ts_utc") or stamp),
+                    _coerce_utc_ns(record.get("ts_utc"), default=stamp),
                     str(record.get("actor") or ""),
                     str(record.get("action_kind") or ""),
                     str(record.get("regime") or ""),
-                    _canonical_json([str(tag) for tag in tags]),
+                    _canonical_json(_context_tag_list(tags)),
                     str(record.get("decision_summary") or ""),
                     body,
                     checksum,
@@ -1269,8 +1380,8 @@ class WALStateStore:
         )
         params: list[Any] = [str(namespace)]
         if prefix is not None:
-            sql += " AND row_key LIKE ?"
-            params.append(f"{str(prefix)}%")
+            sql += " AND row_key LIKE ? ESCAPE '\\'"
+            params.append(_like_prefix(prefix))
         sql += " ORDER BY sort_key ASC, row_key ASC"
         if limit is not None:
             sql += " LIMIT ?"
@@ -1328,8 +1439,9 @@ class WALStateStore:
             materialised = materialised[-max(1, int(max_rows)) :]
         with self.transaction() as tx:
             tx.execute(
-                "DELETE FROM nios_working_memory_local WHERE namespace = ? AND row_key LIKE ?",
-                (token, f"{head}%"),
+                "DELETE FROM nios_working_memory_local"
+                " WHERE namespace = ? AND row_key LIKE ? ESCAPE '\\'",
+                (token, _like_prefix(head)),
             )
             for sort_key, key, body, checksum in materialised:
                 tx.execute(
@@ -1382,8 +1494,9 @@ class WALStateStore:
         """Delete every row of one namespace whose ``row_key`` starts with ``prefix``."""
         with self.transaction() as tx:
             cursor = tx.execute(
-                "DELETE FROM nios_working_memory_local WHERE namespace = ? AND row_key LIKE ?",
-                (str(namespace), f"{str(prefix)}%"),
+                "DELETE FROM nios_working_memory_local"
+                " WHERE namespace = ? AND row_key LIKE ? ESCAPE '\\'",
+                (str(namespace), _like_prefix(prefix)),
             )
             return int(cursor.rowcount or 0)
 
@@ -1391,8 +1504,8 @@ class WALStateStore:
         sql = "SELECT COUNT(*) AS n FROM nios_working_memory_local WHERE namespace = ?"
         params: list[Any] = [str(namespace)]
         if prefix is not None:
-            sql += " AND row_key LIKE ?"
-            params.append(f"{str(prefix)}%")
+            sql += " AND row_key LIKE ? ESCAPE '\\'"
+            params.append(_like_prefix(prefix))
         row = self.connection().execute(sql, tuple(params)).fetchone()
         return int(row["n"]) if row is not None else 0
 
@@ -1415,15 +1528,21 @@ class WALStateStore:
         return counts
 
     def truncate_all(self) -> dict[str, int]:
-        """Delete every row of every table, atomically, and return what went.
+        """Delete every *data* row, atomically, and return what went.
 
         The schema survives: a clean-slate reset must zero the *data*, not force
         a migration on the next open.  ``DELETE`` (not ``DROP``) also keeps the
         ``AUTOINCREMENT`` sequence table honest about what happened.
+
+        ``nios_schema_migrations_local`` is deliberately **excluded** (see
+        :data:`WAL_DATA_TABLES`): the DDL checksums and the legacy-import marker
+        are provenance, not workspace state.  Erasing them made the next open
+        re-run every migration and let an already-imported legacy JSON document
+        be re-imported over the freshly zeroed workspace.
         """
         deleted: dict[str, int] = {}
         with self.transaction() as tx:
-            for table in WAL_TABLES:
+            for table in WAL_DATA_TABLES:
                 cursor = tx.execute(f"DELETE FROM {table}")
                 deleted[table] = int(cursor.rowcount or 0)
             if self._has_sequence_table(tx):

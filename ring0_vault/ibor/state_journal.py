@@ -567,14 +567,21 @@ class AtomicStateJournal:
             return store.wal_checkpoint(mode)
 
     def reset(self) -> dict[str, Any]:
-        """Atomic Clean Slate: zero every WAL table, then answer Clean Slate.
+        """Atomic Clean Slate: zero every WAL *data* table, then answer Clean Slate.
 
-        ``PART 1.1`` requires a factory reset to truncate **every** WAL table and
-        run ``PRAGMA wal_checkpoint(TRUNCATE)``: a reset that leaves rows (or a
-        full write-ahead log) behind has not returned the install to zero.  The
+        ``PART 1.1`` requires a factory reset to truncate every WAL data table
+        and run ``PRAGMA wal_checkpoint(TRUNCATE)``: a reset that leaves rows (or
+        a full write-ahead log) behind has not returned the install to zero.  The
         legacy JSON document, if one is still on disk, is unlinked too -- an
         untouched install therefore stays untouched and a migrated one stops
         looking migrated.
+
+        The migration ledger is **not** data: the DDL checksums and the
+        legacy-import marker have to survive, or the next open would re-run
+        every migration and a legacy file we could not unlink would be imported
+        over the freshly zeroed workspace.  The fallback marker is therefore
+        recorded *after* the truncate -- writing it before the wipe was a marker
+        the wipe immediately deleted.
         """
         with self._lock:
             store: WALStateStore | None = None
@@ -582,6 +589,7 @@ class AtomicStateJournal:
                 store = self._ensure_store()
             elif wal_database_path(self._path).is_file() or self._path.is_file():
                 store = self._ensure_store()
+            unremovable_legacy = False
             try:
                 os.unlink(self._path)
                 _fsync_dir(self._path)
@@ -591,10 +599,11 @@ class AtomicStateJournal:
                 # A legacy file we cannot remove would be re-imported on the next
                 # open, so pin the marker instead: the reset must survive a
                 # read-only directory.
-                if store is not None:
-                    store.record_marker(LEGACY_JSON_IMPORT_MARKER)
+                unremovable_legacy = True
             if store is not None:
                 store.truncate_all()
+                if unremovable_legacy:
+                    store.record_marker(LEGACY_JSON_IMPORT_MARKER)
                 store.wal_checkpoint("TRUNCATE")
                 self._imported = 1
             return _clean_slate()

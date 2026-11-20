@@ -54,7 +54,7 @@ if str(ROOT) not in sys.path:
 SUITE_NAME = Path(__file__).name
 UNITS = 1_000_000
 RING_P99_KEYS = ("ring0_p99_ms", "ring1_p99_ms", "ring2_p99_ms", "ring3_p99_ms")
-RELEASE = "v4.6.0-V2.6"
+RELEASE = "v4.7.0-V2.7"
 HEADLESS_SCHEMA = "v1.6.headless-backend"
 DRIFT_STATES = ("STABLE", "HALVED", "PAUSED")
 
@@ -648,7 +648,7 @@ def test_gate5_static_cache_policy_is_unchanged_for_assets() -> None:
 
 def test_gate6_suite40_belongs_to_the_forty_one_suite_release() -> None:
     suites = sorted(path.name for path in (ROOT / "tests").glob("test_*.py"))
-    assert len(suites) == 41, suites
+    assert len(suites) == 42, suites
     assert SUITE_NAME in suites
     assert "test_v2_3_wal_db_compaction_and_episodic_memory.py" in suites
     assert "test_v2_2_final_institutional_terminal_ui.py" not in suites

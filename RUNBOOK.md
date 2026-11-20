@@ -482,7 +482,7 @@ event.
 ### 1F.7 Release verification for `v3.10.0-V1.9`
 
 ```bash
-python -m pytest tests -q                 # 41 suites, 0 failed, 0 warnings
+python -m pytest tests -q                 # 42 suites, 0 failed, 0 warnings
 python scripts/run_nios.py --smoke-test   # ROWS=23, EXIT=0
 python scripts/preflight_golive.py --fast # 23/23 PASS, EXIT=0
 ```
@@ -585,7 +585,7 @@ Verification commands:
 
 ```bash
 python scripts/run_nios.py --smoke-test          # EXIT=0 required, 22 rows
-python -m pytest tests -q                        # 41 suites, 0 failures, 0 warnings
+python -m pytest tests -q                        # 42 suites, 0 failures, 0 warnings
 python scripts/preflight_golive.py --strict      # go-live readiness certificate, 23/23
 python scripts/preflight_golive.py --fast        # replay smoke receipt (interactive), 23/23
 ```
@@ -608,11 +608,23 @@ report **100% pass across all 41 suites, 0 failed, 0 warnings**,
 `src/`, `dist/assets/` and `package.json` must all be absent. None of the three gates may be
 waived.
 
+Release seal for `v4.7.0-V2.7` (surgical backend repair, 33 audited defects): `pytest tests -q`
+must report **100% pass across all 42 suites, 0 failed, 0 warnings**,
+`python scripts/run_nios.py --smoke-test` **23/23 EXIT=0**, and
+`python scripts/preflight_golive.py --fast` **23/23 PASS, EXIT=0**. The release closes the
+unauthenticated MCP JSON-RPC surface, replaces the `BaseHTTPMiddleware` CSRF hook with a pure
+ASGI guard, moves the live-login pre-flight behind authentication, makes
+`NiosRuntimeSettings` a real `BaseSettings` whose risk knobs reach the live components, and
+repairs the Ring 0 money/OMS/calendar/saga/connector defects plus the SQLite/WAL/PG16, 3-tier
+memory and analytics defects. `ring3_cockpit/ui/openalgo_shell/dist/index.html` must still
+carry **zero** `<script>` tags with `src/`, `dist/assets/` and `package.json` absent. None of
+the three gates may be waived.
+
 Release seal for `v4.3.0-V2.3` (previous, retained for history): `pytest tests -q` had to report
 **100% pass across every suite sealed in that release, 0 failed, 0 warnings** and `python scripts/preflight_golive.py --fast`
 had to report **23/23 PASS, EXIT=0**.
 
-### 3.2a The 41-suite inventory
+### 3.2a The 42-suite inventory
 
 | # | Suite | Covers |
 |---|---|---|
@@ -657,6 +669,7 @@ had to report **23/23 PASS, EXIT=0**.
 | 39 | `tests/test_v2_3_telemetry_closure_and_ui_split.py` | **V2.3** telemetry closure and UI split: measured `latency_ms` with p50/p95/p99 sample counts, all four ring `p99` keys, `feed_lag_ms` `IDLE -> LIVE` after a real tick, `pending_intents_count` moving with a real `MAKER_PEG` order, `adwin_drift` advancing one window per closed trade and mirroring `adwin_drift_by_strategy`, `iv_rank_bps` recomputed from its own `MIN_MAX_52W` window with `INSUFFICIENT_HISTORY` instead of a sentinel, supervisor/overview `ring3_p99_ms`, six telemetry fields consumed without placeholder data, the zero-JavaScript headless shell (`dist/index.html` with zero `<script>` tags, no `src/`, no `dist/assets/`, no `package.json`), and the gateway serving that document with `Cache-Control: no-cache` on every client route |
 | 40 | `tests/test_v2_4_performance_and_optimization_budgets.py` | **V2.4** end-to-end optimisation budgets with zero invariant movement: SQLite WAL connection profile (`journal_mode=wal`, `synchronous=FULL`, `foreign_keys=ON`, `busy_timeout=5000` plus `cache_size=-65536`, `temp_store=MEMORY`, `mmap_size=268435456`, `wal_autocheckpoint=1000`) read back from the engine, thread-local connection reuse with deterministic teardown, index-driven plans for the three Ring 0 hot lookups with no `USE TEMP B-TREE FOR ORDER BY`, byte-identical document/timeline round-trip through the incremental save path, `reset()`-then-`save()` reopening the pool, pure-ASGI latency middleware that never buffers the SSE stream, `GZipMiddleware` at a 1,024-byte floor excluding `text/event-stream`, `Cache-Control: public, max-age=31536000, immutable` on `/assets/*` and `no-cache` on the SPA shell, canonical JSON hash parity through the codec, byte-identical cached versus cold `EntityMemoryGraph` rankings and `GroundedFactPacket` digests, immediate `PerformanceAnalytics` cache invalidation on trade close / deposit / workspace reset, O(1) instrument-registry lookups, `deque(maxlen=…)` bar history, and a headless shell that ships zero JavaScript, zero compiled assets and zero blur / shadow / gradient / pill primitives |
 | 41 | `tests/test_v2_5_hy4_flash_config_and_live_qa_fixes.py` | **V2.5** `hy4-flash-free` as the only dispatchable model with `MODEL_NOT_ALLOWED` rejection, `load_llm_api_config()` free-form prose/key parsing with `***last4` redaction, `reasoning_content`/`content` response fallback, singular `/api/v2/control/llm/probe` alias with real latency + masked key, and regressions for the operator-QA backend defects found and fixed (no React terminal, no Playwright driver) |
+| 42 | `tests/test_v2_7_surgical_backend_repairs.py` | **V2.7** surgical backend repair of the 33 audited defects: unauthenticated `/api/v2/mcp`, `/mcp/rpc` and `/mcp/messages` closed with a real session, body-inspecting CSRF on the cookie kill switch while read-only MCP calls stay exempt, `NiosCsrfASGIMiddleware` proven to be a pure ASGI middleware rather than `BaseHTTPMiddleware`, live login authenticating before the 23-gate pre-flight, `NiosRuntimeSettings` as a real `NIOS_RUNTIME_*` `BaseSettings` whose risk knobs propagate into `SmartOMS.drawdown` / `PostMortemRecorder`, weekend and out-of-range-year calendar closure, flipped-direction reconciliation drift (`+100` vs `-100` = 200%), `IndependenceVerdict` dataclass handling, `NIFTY` freeze slicing, the OMS lifecycle reaching `FILLED` / `CANCELED`, the profit-split saga's statutory escrow, Binance sweep, ledger compensation and pacing progression, clean-slate conformal rebinding, `to_micros(True)` rejection, WAL/PG16 checkpoint and episodic normalisation, migration preservation across `truncate_all()`, literal-`_` `LIKE` prefixes, 3-tier memory scans and alias invalidation, wall-clock bitemporal stamps, `_calmar` on a wiped-out curve, `hy4-flash-free` transport wiring with `Authorization: Bearer` and an OpenAI-compatible `/chat/completions`, autopilot calendar/`symbols=`/memory vocabulary, WebSocket rolling window and reconnect recovery, NATS locking and real option-chain IV rank |
 
 
 ### 3.3 Chaos / crash injection

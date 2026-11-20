@@ -60,6 +60,12 @@ class AlertCenter:
         self._lock = threading.RLock()
         self._rows: list[dict[str, Any]] = []
         self._by_id: dict[str, dict[str, Any]] = {}
+        #: ``G9``: an acknowledgement that never reached the journal is a
+        #: logbook that lies about what the operator has seen.  Counted and
+        #: surfaced -- never raised from inside the alert centre, because its
+        #: own failure path must not recurse into another alert write.
+        self.persist_errors: int = 0
+        self.last_persist_error: str | None = None
         self._load()
 
     # -- persistence ------------------------------------------------------
@@ -89,11 +95,20 @@ class AlertCenter:
                 self._by_id.pop(str(gone.get("alert_id", "")), None)
 
     def _persist(self) -> None:
+        """Write the incident log; a failure is recorded, never swallowed.
+
+        Deliberately does **not** raise an alert here: ``AlertCenter`` *is* the
+        alert sink, so re-entering ``raise_alert`` from a failed alert write is
+        the one recursion this class must never allow.  Callers that have a
+        second channel (the trade-close saga, the control plane) read
+        :attr:`persist_errors` / :attr:`last_persist_error` and escalate.
+        """
         rows = self._rows[-self.max_records :]
         try:
             self.journal.update(**{ALERT_JOURNAL_KEY: rows})
-        except Exception:  # pragma: no cover - best effort under disk failure
-            pass
+        except Exception as exc:  # noqa: BLE001 - counted, surfaced, never silent
+            self.persist_errors += 1
+            self.last_persist_error = f"{type(exc).__name__}: {exc}"
 
     # -- raising ----------------------------------------------------------
     def raise_alert(
@@ -196,6 +211,9 @@ class AlertCenter:
             "severity_counts": counts,
             "journal_key": ALERT_JOURNAL_KEY,
             "journal_backed": True,
+            "persist_errors": int(self.persist_errors),
+            "last_persist_error": self.last_persist_error,
+            "durable": self.persist_errors == 0,
             "filters": {
                 "severity": str(severity).strip().upper() if severity else None,
                 "unacked_only": bool(unacked_only),
@@ -245,6 +263,9 @@ class AlertCenter:
             "severity_counts": payload["severity_counts"],
             "severities": list(ALERT_SEVERITIES),
             "max_records": self.max_records,
+            "persist_errors": int(self.persist_errors),
+            "last_persist_error": self.last_persist_error,
+            "durable": self.persist_errors == 0,
             "as_of_utc_ns": time.time_ns(),
             "law": "sec_016 - an incident is durable, not a transient toast",
         }

@@ -52,9 +52,22 @@ API_FILE_ENV = "NIOS_LLM_API_FILE"
 BASE_URL_ENV = "NIOS_LLM_BASE_URL"
 
 #: Longest key-like token in free-form prose (API keys, session tokens, ...).
-_KEY_TOKEN = re.compile(r"[A-Za-z0-9_-]{20,}")
+#: Dots are allowed so JWT/base64url style keys survive, but bare domains are
+#: rejected by :data:`_DOMAIN_LIKE` below.
+_KEY_TOKEN = re.compile(r"[A-Za-z0-9_.\-]{20,}")
 #: An ``http(s)://`` URL, if the operator pasted one alongside the key.
 _URL = re.compile(r"https?://[^\s\"'<>]+")
+#: Absolute filesystem paths, which frequently embed long directory names that
+#: look exactly like an API key to a naive length-based matcher.
+_WINDOWS_PATH = re.compile(r"[A-Za-z]:\\[^\s\"'<>]*")
+_POSIX_PATH = re.compile(r"(?<![\w.\-])/(?:[\w.\-]+/)+[\w.\-]*")
+#: A bare hostname (``api.example.com``) is never an API key.
+_DOMAIN_LIKE = re.compile(r"^(?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}$")
+#: Explicit ``KEY=VALUE`` / JSON / ``api_key: value`` forms are preferred.
+_KEY_VALUE = re.compile(
+    r"(?:api[_-]?key|apikey|key|token|secret)\s*[=:]\s*[\"']?([A-Za-z0-9_.\-]{20,})",
+    re.IGNORECASE,
+)
 #: Advisory model hint in prose ("use this model -- hy4-flash-free").
 _MODEL_HINT = re.compile(
     r"(?:model|use\s+this\s+model)\s*[:=-]{1,3}\s*([A-Za-z0-9_.\-/]+)",
@@ -150,6 +163,31 @@ def _resolve_path(file_path: str | None) -> str:
     return env_path or DEFAULT_LLM_API_FILE
 
 
+def _scrub_noise(text: str) -> str:
+    """Remove URLs and filesystem paths before any key-shaped token matching."""
+    cleaned = _URL.sub(" ", str(text or ""))
+    cleaned = _WINDOWS_PATH.sub(" ", cleaned)
+    cleaned = _POSIX_PATH.sub(" ", cleaned)
+    return cleaned
+
+
+def extract_api_key(text: str) -> str:
+    """Extract the API key token from operator prose, ``KEY=VALUE`` or JSON.
+
+    URLs, absolute paths and bare hostnames are stripped first: a directory
+    name like ``opencode-g0-api`` or a host like ``api.example.com`` is longer
+    than 20 characters and would otherwise win a naive "longest token" match.
+    """
+    cleaned = _scrub_noise(text)
+    explicit = _KEY_VALUE.search(cleaned)
+    if explicit is not None:
+        candidate = explicit.group(1)
+        if not _DOMAIN_LIKE.match(candidate):
+            return candidate
+    tokens = [token for token in _KEY_TOKEN.findall(cleaned) if not _DOMAIN_LIKE.match(token)]
+    return max(tokens, key=len) if tokens else ""
+
+
 def load_llm_api_config(file_path: str | None = None) -> LLMApiConfig:
     """Load and parse the operator key file into a redacted config object.
 
@@ -160,8 +198,7 @@ def load_llm_api_config(file_path: str | None = None) -> LLMApiConfig:
     path = _resolve_path(file_path)
     text = Path(path).read_text(encoding="utf-8", errors="replace")
 
-    tokens = _KEY_TOKEN.findall(text)
-    key = max(tokens, key=len) if tokens else ""
+    key = extract_api_key(text)
 
     declared: str | None = None
     hint = _MODEL_HINT.search(text)

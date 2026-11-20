@@ -509,17 +509,28 @@ class LiveBarAggregator:
                 "gamma_exposure_units": "directional_notional_micros",
                 "put_call_ratio": round(pcr, 6),
                 "atm_iv": round(float(atm_iv), 6) if atm_iv is not None else None,
-                "iv_rank_bps": int(round(float(atm_iv or 0.0) * 10_000)),
                 "ts_utc_ns": stamp,
             }
-            surface["surface_sha256"] = _seal(surface)
-            state.surface = surface
             if atm_iv is not None and float(atm_iv) > 0.0:
                 # V2.3: keep the real ATM-IV observation so ``iv_rank_bps`` can
                 # be a trailing min-max rank instead of a constant.
                 self._iv_history.setdefault(
                     (token, key_symbol), deque(maxlen=self._max_iv_samples)
                 ).append((stamp, float(atm_iv)))
+            # ``iv_rank_bps`` is a *rank*, never the IV level: the observation is
+            # folded into the window first, then ranked against that window.  A
+            # thin window reports ``None`` -- inventing a rank from one sample is
+            # how "calm" and "expensive" get confused at the worst moment.
+            detail = self.option_iv_rank(
+                silo=token,
+                symbol=key_symbol,
+                current_iv=atm_iv,
+                now_ns=stamp,
+            )
+            surface["iv_rank_bps"] = detail.get("iv_rank_bps")
+            surface["iv_rank_detail"] = dict(detail)
+            surface["surface_sha256"] = _seal(surface)
+            state.surface = surface
             self._surfaces += 1
             self._call_sink("update_option_surface", surface=surface, now_ns=stamp)
             return surface

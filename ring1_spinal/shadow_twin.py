@@ -284,8 +284,16 @@ class ShadowExecutionTwin:
         qty: float | None = None,
         expected_bps: float = 0.0,
         cost_floor: SiloCostFloor | None = None,
+        wall_ns: int | None = None,
     ) -> ShadowFill | None:
         """Attempt a live-L2 maker fill for one strategy.
+
+        ``now_ns`` is the Ring 1 **monotonic** clock: it drives the peg TTL, the
+        re-peg window and the fill's ordering stamp.  It is never persisted.
+        ``wall_ns`` is the UTC epoch-nanosecond stamp written to the Tier-2
+        conformal window (``created_at_ns`` / ``as_of_ns`` /
+        ``knowledge_ts_ns``); it defaults to ``time.time_ns()`` so a monotonic
+        stamp can never partition a trade onto ``1970-01-01``.
 
         Returns the completed :class:`ShadowFill`, or ``None`` when the peg is
         resting (no opposite-side executed aggression at/through the touch).
@@ -380,22 +388,31 @@ class ShadowExecutionTwin:
         # Law 4: the fill is only *counted* once its residual reached the
         # conformal window.  Incrementing before settlement let a silently
         # failing store hand out 30/30 graduation with an empty window.
-        if self._settle(fill):
+        # The persisted stamp is wall-clock UTC: one call so the worker's
+        # prediction, its settlement and the raw store row share one instant.
+        wall_stamp = int(wall_ns) if wall_ns is not None else time.time_ns()
+        if self._settle(fill, wall_ns=wall_stamp):
             self._counts[token] = self._counts.get(token, 0) + 1
             self._fills.setdefault(token, []).append(fill)
 
         return fill
 
     # -- conformal settlement ---------------------------------------------
-    def _settle(self, fill: ShadowFill) -> bool:
+    def _settle(self, fill: ShadowFill, *, wall_ns: int | None = None) -> bool:
         """Feed the completed shadow trade into the 200-trade conformal window.
 
         Returns ``True`` only when a residual was actually recorded.  The fill
         counter is incremented **after** this call succeeds, so ``is_graduated``
         can never report 30/30 while the conformal window holds zero residuals
         (Law 4: graduation is earned on calibrated fills, not on attempts).
+
+        ``fill.fill_time_ns`` is the monotonic fill stamp; every bitemporal key
+        handed to the settlement worker or the feature store is ``wall_ns``
+        (UTC epoch nanoseconds) instead, because a monotonic value is a count of
+        nanoseconds since boot and would partition the trade on 1970-01-01.
         """
         settle_started = time.perf_counter_ns()
+        as_of_ns = int(wall_ns) if wall_ns is not None else time.time_ns()
         recorded = False
         try:
             worker = self._worker
@@ -406,14 +423,14 @@ class ShadowExecutionTwin:
                     symbol=fill.symbol,
                     predicted_net_bps=fill.expected_bps,
                     horizon_ns=0,
-                    created_at_ns=fill.fill_time_ns,
+                    created_at_ns=as_of_ns,
                     silo=fill.silo,
                     is_shadow=True,
                 )
                 worker.settle_prediction(
                     fill.trade_id,
                     fill.realized_net_bps,
-                    now_ns=fill.fill_time_ns,
+                    now_ns=as_of_ns,
                     is_shadow=True,
                 )
                 recorded = True
@@ -421,8 +438,8 @@ class ShadowExecutionTwin:
                 self._store.append_conformal_residual(
                     fill.strategy_id,
                     fill.residual_bps,
-                    fill.fill_time_ns,
-                    knowledge_ts_ns=fill.fill_time_ns,
+                    as_of_ns,
+                    knowledge_ts_ns=as_of_ns,
                     trade_id=fill.trade_id,
                     realized_net_bps=fill.realized_net_bps,
                     is_shadow=True,
@@ -445,11 +462,16 @@ class ShadowExecutionTwin:
 
     # -- conformal read-out -----------------------------------------------
     def q98_bps(self, strategy_id: str, as_of_ns: int | None = None) -> float:
-        """``Q_0.98(Residuals)`` for the strategy; ``+inf`` while cold."""
+        """``Q_0.98(Residuals)`` for the strategy; ``+inf`` while cold.
+
+        ``as_of_ns`` bounds a bitemporal read, so it defaults to wall clock --
+        the same clock the settled rows were written with, not the monotonic
+        fill stamp.
+        """
         store = self._store
         if store is None or not hasattr(store, "get_q98_residual"):
             return math.inf
-        stamp = int(as_of_ns) if as_of_ns is not None else time.monotonic_ns()
+        stamp = int(as_of_ns) if as_of_ns is not None else time.time_ns()
         window = store.get_q98_residual(str(strategy_id), stamp)
         return float(getattr(window, "q98_bps", math.inf))
 
@@ -457,7 +479,7 @@ class ShadowExecutionTwin:
         store = self._store
         if store is None or not hasattr(store, "get_q98_residual"):
             return False
-        stamp = int(as_of_ns) if as_of_ns is not None else time.monotonic_ns()
+        stamp = int(as_of_ns) if as_of_ns is not None else time.time_ns()
         window = store.get_q98_residual(str(strategy_id), stamp)
         return bool(getattr(window, "calibrated", False))
 

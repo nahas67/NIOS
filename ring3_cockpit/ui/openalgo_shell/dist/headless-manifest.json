@@ -1,6 +1,6 @@
 {
   "schema_version": "v1.6.headless-backend",
-  "release": "v4.6.0-V2.6",
+  "release": "v4.7.0-V2.7",
   "generated_by": "ring3_cockpit/gateway/control_plane.py",
   "frontend": "NONE",
   "javascript": 0,

@@ -162,8 +162,14 @@ premium 247.0 bps.
 
 ## Test suite
 
-**41 suites · 0 failures · 0 warnings.** V2.6 is a **pure headless backend**: the React
-terminal, its build tooling, its compiled bundles and its Playwright QA driver are gone. A warning is treated as a defect:
+**42 suites · 0 failures · 0 warnings.** V2.7 is a **surgical backend repair** of 33 audited
+defects on top of the pure headless V2.6 backend. It closes the unauthenticated MCP JSON-RPC
+surface, replaces the `BaseHTTPMiddleware` CSRF hook with a pure ASGI guard, moves the
+live-login pre-flight behind authentication, makes `NiosRuntimeSettings` a real
+`NIOS_RUNTIME_*` `BaseSettings` whose risk knobs reach the live components, and repairs the
+Ring 0 money / OMS / calendar / saga / connector defects plus the SQLite WAL, PG16, 3-tier
+memory and analytics defects. The React terminal, its build tooling, its compiled bundles and
+its Playwright QA driver remain gone. A warning is treated as a defect:
 `pyproject.toml` sets `filterwarnings = ["error"]` and exempts only four named third-party donor
 modules.
 
@@ -563,7 +569,7 @@ ring1_spinal/              zero-GC hot path + feed adapters
 ring2_brain/               quant/ truth/ mirofish/ cognition/
 ring3_cockpit/             gateway/ ui/openalgo_shell/
 specs/                     TLA+ models: KillSwitch, OrderLifecycle, Outbox, Reconciliation
-tests/                     41 headless backend suites
+tests/                     42 headless backend suites
 scripts/run_nios.py        smoke test + unified server
 scripts/nios_port_check.py free-port resolver (--scan 8000 8010)
 scripts/preflight_golive.py 23-gate go-live readiness certificate (--strict / --fast)

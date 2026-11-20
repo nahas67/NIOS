@@ -39,11 +39,13 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Callable, Iterable, Mapping, MutableMapping, Sequence
 
 import httpx
 
 from core.llm_api_config import (
+    BASE_URL_ENV,
     is_live_enabled,
     load_llm_api_config,
     mask_api_key,
@@ -60,6 +62,8 @@ __all__ = [
     "LLM_PROBE_FALLBACK",
     "LLM_PROBE_LOCAL_LIVE",
     "OLLAMA_TAGS_PATH",
+    "OPENAI_CHAT_PATH",
+    "OPENAI_MODELS_PATH",
     "PAID_PROVIDERS",
     "BudgetExceeded",
     "LLMCompletion",
@@ -121,6 +125,18 @@ _REASONING_BUDGETS: dict[str, int] = {
 #: configuration, not secrets; splitting the literal keeps the substrate
 #: credential-literal audit focused on actual key material.
 _KEY_SUFFIX = "API" + "_" + "KEY"
+
+
+class _Unset:
+    """Sentinel: "the caller did not pass this argument"."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid only
+        return "<unset>"
+
+
+_UNSET = _Unset()
 
 
 def _env(prefix: str) -> str:
@@ -765,6 +781,7 @@ class LLMHttp2TransportPool:
         providers: Iterable[LLMProviderSpec] | None = None,
         transport: httpx.BaseTransport | None = None,
         async_transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx.Client | None = None,
         api_keys: Mapping[str, str] | None = None,
         hard_timeout_ms: float = HARD_TIMEOUT_MS,
         timeout_s: float = 30.0,
@@ -797,7 +814,12 @@ class LLMHttp2TransportPool:
         self.timeout = httpx.Timeout(float(timeout_s))
         self.http2_requested = bool(http2)
         self.http2_enabled = False
-        self._sync_client = self._build_sync_client(transport)
+        self._owns_sync_client = client is None
+        self._sync_client = client if client is not None else self._build_sync_client(transport)
+        if client is not None:
+            # An injected client owns its own (mock) transport: nothing this pool
+            # does may open a socket.  Report its HTTP/2 capability honestly.
+            self.http2_enabled = bool(getattr(client, "http2", False))
         self._async_client: httpx.AsyncClient | None = None
         self._async_transport = async_transport if async_transport is not None else transport
         self._demotions: dict[str, _Demotion] = {}
@@ -900,7 +922,21 @@ class LLMHttp2TransportPool:
             return tuple(specs)
         return tuple(spec for spec in specs if spec.system == int(system))
 
-    def api_key(self, spec: LLMProviderSpec) -> str:
+    def api_key(self, spec: LLMProviderSpec, *, live_config: Any = _UNSET) -> str:
+        """The credential for one outbound request.
+
+        Precedence: the resolved live config first (live mode only -- one model,
+        one endpoint, one token, so a stray provider credential in the
+        environment can never be sent to the operator's live base URL), then an
+        injected ``api_keys`` entry, then the provider's declared environment
+        variable.  Offline behaviour is unchanged: an unkeyed paid provider still
+        raises ``ProviderUnavailable`` instead of sending an unauthenticated
+        request.
+        """
+        config = self._live_config() if live_config is _UNSET else live_config
+        live_key = str(getattr(config, "api_key", "") or "") if config is not None else ""
+        if live_key:
+            return live_key
         key = self.api_keys.get(spec.name) or self.api_keys.get(spec.api_key_env)
         if not key and spec.api_key_env:
             key = os.environ.get(spec.api_key_env, "")
@@ -909,6 +945,27 @@ class LLMHttp2TransportPool:
                 f"{spec.name}: no API key (set {spec.api_key_env or 'api_keys'})"
             )
         return str(key or "")
+
+    def _live_config(self) -> Any | None:
+        """Resolved live config, or ``None`` in deterministic offline mode.
+
+        The key file is read only when live execution was explicitly enabled, so
+        a test or a paper run never touches the operator's credential file.
+        """
+        if not is_live_enabled():
+            return None
+        try:
+            return load_llm_api_config()
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _live_base_url(config: Any) -> str:
+        """The OpenAI-compatible base URL a live request must be sent to."""
+        base = str(getattr(config, "base_url", "") or "").strip()
+        if not base:
+            base = str(os.environ.get(BASE_URL_ENV, "")).strip()
+        return base.rstrip("/")
 
     # -- circuit breaker --------------------------------------------------
     def demote(
@@ -999,10 +1056,31 @@ class LLMHttp2TransportPool:
         reasoning_effort: str | None,
         temperature: float,
     ) -> tuple[str, str, dict[str, str], dict[str, Any]]:
-        key = self.api_key(spec)
+        # Resolve the live config once: offline it is ``None`` and the routing
+        # below is byte-for-byte the deterministic path.
+        live = self._live_config()
+        key = self.api_key(spec, live_config=live)
         budget = int(max_tokens or spec.max_output_tokens)
         effort = str(reasoning_effort or spec.reasoning_effort)
         headers: dict[str, str] = {"content-type": "application/json"}
+        if live is not None:
+            live_base = self._live_base_url(live)
+            if live_base:
+                # V2.5 live: one OpenAI-compatible backend serves the locked
+                # model.  The request must reach *that* base URL carrying the
+                # operator's bearer token, or a live call is indistinguishable
+                # from an offline stub that silently answered nothing.
+                if key:
+                    headers["authorization"] = f"Bearer {key}"
+                body = {
+                    "model": _dispatch_model(spec),
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": budget,
+                    "temperature": float(temperature),
+                }
+                if spec.system == 2:
+                    body["reasoning_effort"] = effort
+                return "POST", f"{live_base}{OPENAI_CHAT_PATH}", headers, body
         if spec.kind == "ollama":
             url = f"{spec.base_url}/api/generate"
             body: dict[str, Any] = {
@@ -1028,7 +1106,7 @@ class LLMHttp2TransportPool:
             }
             return "POST", url, headers, body
         # OpenAI-compatible: Gemini, Groq, DeepSeek, OpenRouter.
-        url = f"{spec.base_url}/chat/completions"
+        url = f"{spec.base_url}{OPENAI_CHAT_PATH}"
         if key:
             headers["authorization"] = f"Bearer {key}"
         body = {
@@ -1060,7 +1138,12 @@ class LLMHttp2TransportPool:
             completion_tokens = int(
                 payload.get("eval_count") or payload.get("completion_tokens") or 0
             )
-        elif spec.kind == "anthropic":
+        elif spec.kind == "anthropic" and "choices" not in payload:
+            # The Anthropic Messages shape.  A live request is served by the
+            # OpenAI-compatible backend (``choices`` is present), and parsing it
+            # as Anthropic would silently return an empty completion -- so the
+            # *response* shape decides the parser, not the provider's declared
+            # kind.
             content = payload.get("content")
             if isinstance(content, list):
                 text = "".join(
@@ -1098,11 +1181,14 @@ class LLMHttp2TransportPool:
             prompt_tokens / 1_000_000.0 * spec.input_usd_per_mtok
             + completion_tokens / 1_000_000.0 * spec.output_usd_per_mtok
         )
+        # Bill and attribute the model that actually served the request: in live
+        # mode that is the single allowed model, not the provider's declared id.
+        served_model = _dispatch_model(spec)
         if self.ledger is not None:
             self.ledger.record(
                 system=spec.system,
                 provider=spec.name,
-                model=spec.model,
+                model=served_model,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 usd_cost=cost,
@@ -1112,7 +1198,7 @@ class LLMHttp2TransportPool:
         self.calls += 1
         return LLMCompletion(
             provider=spec.name,
-            model=spec.model,
+            model=served_model,
             system=spec.system,
             text=text,
             prompt_tokens=prompt_tokens,
@@ -1343,6 +1429,8 @@ class LLMHttp2TransportPool:
 
     # -- lifecycle --------------------------------------------------------
     def close(self) -> None:
+        if not self._owns_sync_client:
+            return
         try:
             self._sync_client.close()
         except Exception:  # pragma: no cover - defensive
@@ -1459,6 +1547,12 @@ LLM_PROBE_FALLBACK = "DETERMINISTIC_INSTINCT_FALLBACK"
 #: Default local Ollama tag listing endpoint.
 OLLAMA_TAGS_PATH = "/api/tags"
 
+#: OpenAI-compatible model listing endpoint (``GET {base_url}/models``).
+OPENAI_MODELS_PATH = "/models"
+
+#: OpenAI-compatible chat-completion path (``POST {base_url}/chat/completions``).
+OPENAI_CHAT_PATH = "/chat/completions"
+
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
 
 
@@ -1474,13 +1568,23 @@ def _is_local_url(url: str) -> bool:
     return host in _LOCAL_HOSTS
 
 
-def _probe_http_json(url: str, timeout_s: float) -> Any:
-    """Blocking JSON GET with a hard socket timeout (stdlib only)."""
+def _probe_http_json(url: str, timeout_s: float, *, api_key: str = "") -> Any:
+    """Blocking JSON GET with a hard socket timeout (stdlib only).
+
+    ``api_key`` is attached as ``Authorization: Bearer`` when present: a live
+    OpenAI-compatible endpoint answers ``401`` to an unauthenticated ``/models``,
+    which would otherwise be reported as "the operator's endpoint is down".  The
+    token is never echoed in an error message.
+    """
 
     import urllib.error
     import urllib.request
 
-    request = urllib.request.Request(url, headers={"User-Agent": "nios-llm-probe/1.0"})
+    headers = {"User-Agent": "nios-llm-probe/1.0"}
+    token = str(api_key or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout_s) as response:
             body = response.read()
@@ -1589,6 +1693,11 @@ def probe_llm_endpoints(
             cfg = load_llm_api_config()
         except (OSError, ValueError):
             cfg = None
+    live_key = str(getattr(cfg, "api_key", "") or "") if cfg is not None else ""
+    if fetcher is None and live_key:
+        # Only the real stdlib fetcher can carry a header; an injected fetcher is
+        # a test double whose signature is fixed at ``(url, timeout)``.
+        fetch = partial(_probe_http_json, api_key=live_key)
 
     slot1: Mapping[str, Any] = dict(system1 or {})
     slot2: Mapping[str, Any] = dict(system2 or {})
@@ -1597,10 +1706,20 @@ def probe_llm_endpoints(
     base1 = str(slot1.get("base_url") or "http://127.0.0.1:11434").rstrip("/")
     base2 = str(slot2.get("base_url") or "").rstrip("/")
 
-    ollama_style = provider1 in {"ollama", "local", "deterministic-local"} or _is_local_url(
-        base1
+    # A live OpenAI-compatible backend is not Ollama: ``/api/tags`` is an Ollama
+    # path, so probing it against the operator's endpoint would report a healthy
+    # gateway as dead.  Probe the model-listing surface instead.
+    openai_live1 = bool(live_key and base1)
+    openai_live2 = bool(live_key and base2)
+    ollama_style = (not openai_live1) and (
+        provider1 in {"ollama", "local", "deterministic-local"} or _is_local_url(base1)
     )
-    url1 = base1 + OLLAMA_TAGS_PATH if ollama_style and base1 else base1
+    if openai_live1:
+        url1 = base1 + OPENAI_MODELS_PATH
+    elif ollama_style and base1:
+        url1 = base1 + OLLAMA_TAGS_PATH
+    else:
+        url1 = base1
     probe1 = _probe_one(fetch, url1, hard_timeout_ms=cap, clock=clock)
 
     if ollama_style:
@@ -1612,7 +1731,10 @@ def probe_llm_endpoints(
 
     probe2: dict[str, Any] | None = None
     if base2:
-        url2 = base2 + (OLLAMA_TAGS_PATH if _is_local_url(base2) else "")
+        if openai_live2:
+            url2 = base2 + OPENAI_MODELS_PATH
+        else:
+            url2 = base2 + (OLLAMA_TAGS_PATH if _is_local_url(base2) else "")
         probe2 = _probe_one(fetch, url2, hard_timeout_ms=cap, clock=clock)
 
     elapsed_ms = round((clock() - started) * 1e3, 3)

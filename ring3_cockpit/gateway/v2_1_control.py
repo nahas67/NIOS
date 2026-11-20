@@ -32,6 +32,8 @@ Design notes worth keeping:
 from __future__ import annotations
 
 import hashlib
+import importlib
+import inspect
 import math
 import secrets
 import time
@@ -64,6 +66,10 @@ __all__ = [
     "CSRF_EXEMPT_PATHS",
     "CSRF_EXEMPT_PREFIXES",
     "CSRF_HEADER",
+    "MCP_CALL_PATH",
+    "MCP_KILLSWITCH_TOOL",
+    "NiosCsrfASGIMiddleware",
+    "SETTLED_SAGA_STATES",
     "V21ControlPlaneMixin",
     "csrf_token_for",
     "register_v2_1_routes",
@@ -89,9 +95,10 @@ CSRF_EXEMPT_PATHS: frozenset[str] = frozenset(
         "/api/v2/auth/login",
         "/api/v2/auth/login/paper",
         "/api/v2/auth/login/live",
-        # Documented read-only MCP bridge: it reads a tool's output and mutates
-        # nothing in Ring 0, so there is no state for CSRF to protect.  The route
-        # itself still demands an operator session once a vault exists.
+        # MCP bridge ``call``: read-only tool traffic needs no CSRF token, but
+        # the ASGI guard inspects the body and *does* demand one when the call
+        # is the emergency kill switch (a safety mutation).  The route itself
+        # still demands an operator session once a vault exists.
         "/api/v2/mcp/call",
     }
 )
@@ -116,6 +123,116 @@ def csrf_token_for(session_token: str) -> str:
     return hashlib.sha256(f"nios-csrf-v1:{session_token}".encode("utf-8")).hexdigest()[:32]
 
 
+#: ``V2.7``: the MCP ``call`` route stays exempt for *read-only* tool traffic
+#: (the V1.9 read-only cookie regression depends on it), but a
+#: cookie-authenticated safety mutation -- the one-way emergency kill switch --
+#: must echo the CSRF header like every other mutating POST.
+MCP_CALL_PATH: str = "/api/v2/mcp/call"
+MCP_KILLSWITCH_TOOL: str = "nios_emergency_killswitch"
+
+
+def _session_cookie(header: str) -> str:
+    """Extract ``nios_session`` from a raw ``Cookie`` request header."""
+    for part in str(header or "").split(";"):
+        name, _, value = part.partition("=")
+        if name.strip() == "nios_session":
+            return value.strip()
+    return ""
+
+
+async def _buffer_body(receive: Any) -> tuple[bytes, Any]:
+    """Drain an ASGI request body and return a ``receive`` that replays it."""
+    chunks: list[bytes] = []
+    while True:
+        message = await receive()
+        if message.get("type") == "http.disconnect":  # pragma: no cover
+            break
+        chunks.append(message.get("body", b"") or b"")
+        if not message.get("more_body", False):
+            break
+    body = b"".join(chunks)
+    state = {"replayed": False}
+
+    async def _replay() -> dict[str, Any]:
+        if not state["replayed"]:
+            state["replayed"] = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return await receive()
+
+    return body, _replay
+
+
+class NiosCsrfASGIMiddleware:
+    """``G11`` double-submit CSRF guard implemented as *pure ASGI* middleware.
+
+    ``@app.middleware("http")`` compiles to Starlette's ``BaseHTTPMiddleware``,
+    which runs the downstream app inside a body-buffering task group and hands
+    back a wrapped response.  That is tolerable for a JSON route and actively
+    harmful for ``text/event-stream``: the SSE generator is pumped through an
+    anyio memory stream, delaying the first event and leaving the stream task
+    suspended after a client disconnect.  A pure ASGI class forwards
+    ``receive``/``send`` untouched, mirroring ``LatencyASGIMiddleware``.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1")
+            for key, value in (scope.get("headers") or ())
+        }
+        method = (scope.get("method") or "GET").upper()
+        path = scope.get("path") or ""
+        if (
+            method in CSRF_SAFE_METHODS
+            or not path.startswith("/api/v2/")
+            or (headers.get("x-nios-session") or "").strip()
+        ):
+            # Safe verbs, non-API paths and the header transport (which a
+            # cross-site form post cannot produce) are not CSRF vectors.
+            await self.app(scope, receive, send)
+            return
+
+        cookie = _session_cookie(headers.get("cookie", ""))
+        if not cookie:
+            # Unauthenticated: let the route answer with its own 401.
+            await self.app(scope, receive, send)
+            return
+
+        guarded = path not in CSRF_EXEMPT_PATHS and not any(
+            path.startswith(prefix) for prefix in CSRF_EXEMPT_PREFIXES
+        )
+        if path == MCP_CALL_PATH:
+            # ``/mcp/call`` is exempt for reads, but the body decides whether
+            # this particular call is a safety mutation.  Buffer and replay.
+            body, receive = await _buffer_body(receive)
+            guarded = MCP_KILLSWITCH_TOOL in body.decode("utf-8", "replace")
+
+        if not guarded:
+            await self.app(scope, receive, send)
+            return
+
+        provided = (headers.get(CSRF_HEADER.lower()) or "").strip()
+        expected = csrf_token_for(cookie)
+        if not provided or not secrets.compare_digest(provided, expected):
+            await JSONResponse(
+                status_code=403,
+                content={
+                    "detail": "CSRF_TOKEN_MISSING_OR_INVALID",
+                    "csrf_header": CSRF_HEADER,
+                    "hint": "call GET /api/v2/auth/session with the cookie session to obtain csrf_token",
+                },
+            )(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
 #: ``sec_009``: the signed integer-micro envelope an ingress payload may not leave.
 #: ``MONEY_MAX`` is the u128 ledger ceiling measured in micros.
 MONEY_MAX: int = int(_LEDGER_MONEY_MAX)
@@ -129,6 +246,38 @@ def _iso_utc(ns: int | None) -> str | None:
         return datetime.fromtimestamp(int(ns) / 1_000_000_000, tz=timezone.utc).isoformat()
     except (OverflowError, OSError, ValueError):  # pragma: no cover - defensive
         return None
+
+
+#: ``V2.7`` (PART 3.6b): the saga states whose P&L is **settled** money.
+#:
+#: ``COMPENSATED`` and ``COMPENSATION_PARTIAL`` are terminal but not settled:
+#: the close was rolled back, so its realized net must never enter the curve.
+#: ``IN_PROGRESS``/``RECOVERED_INCOMPLETE``/``PENDING_*`` are not terminal.
+SETTLED_SAGA_STATES: frozenset[str] = frozenset({"COMPLETED", "LOSS_RECORDED"})
+
+
+def _performance_identities(*values: Any) -> set[str]:
+    """Non-empty identity tokens for one settled record (dedupe key)."""
+    tokens: set[str] = set()
+    for value in values:
+        token = str(value or "").strip()
+        if token:
+            tokens.add(token)
+    return tokens
+
+
+def _accepts_keyword(callable_: Any, name: str) -> bool:
+    """True when ``callable_`` can be called with ``name=``."""
+    try:
+        parameters = inspect.signature(callable_).parameters
+    except (TypeError, ValueError):  # pragma: no cover - builtins and C callables
+        return False
+    if name in parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
 
 
 class AlertAckRequest(BaseModel):
@@ -184,6 +333,10 @@ class AutopilotCycleRequest(BaseModel):
     mission_id: str = Field(default="", max_length=64)
     tranches: list[dict[str, Any]] = Field(default_factory=list)
     now_ns: int | None = Field(default=None, ge=0)
+    #: ``V2.7`` (PART 3.6c): optional universe narrowing.  Bounded so a hostile
+    #: payload cannot make the scanner allocate an unbounded symbol list, and
+    #: additive so an existing ``{tranches: [...]}`` body keeps its exact shape.
+    symbols: list[str] = Field(default_factory=list, max_length=512)
 
 
 class TradeCloseRequest(BaseModel):
@@ -260,6 +413,29 @@ class ClearFreezeRequest(BaseModel):
     operator: str = Field(default="ring3.operator", max_length=128)
 
 
+class _LifecycleReconciliationAdapter:
+    """Adapt the ``G12`` reconciliation path to the worker's ``.run()`` hook.
+
+    ``NiosLifecycleWorker._job_reconciliation`` calls ``runner.run(now_ns=...)``
+    and reads ``frozen_silos``/``drift_detected`` off the result.
+    ``ColdStartReconciler`` exposes ``reconcile(snapshots)`` instead, so handing
+    the reconciler itself to the worker yields ``RECONCILER_HAS_NO_RUN`` forever
+    -- a job that is scheduled, counted and does nothing.  This adapter runs the
+    *same* ``v21_reconciliation_run`` the operator endpoint runs, so a periodic
+    pass and a manual pass can never disagree.
+    """
+
+    __slots__ = ("_control",)
+
+    def __init__(self, control: Any) -> None:
+        self._control = control
+
+    def run(self, *, now_ns: int | None = None) -> dict[str, Any]:
+        del now_ns  # the reconciler stamps its own measured window
+        report = self._control.v21_reconciliation_run(dry_run=False)
+        return dict(report or {})
+
+
 class V21ControlPlaneMixin:
     """V2.1 closed-loop surfaces attached to :class:`ControlPlane`."""
 
@@ -283,6 +459,27 @@ class V21ControlPlaneMixin:
         return center
 
     @property
+    def quota_engine(self) -> Any:
+        """The **one** virtual-margin quota engine (``G1``/``G4`` share it).
+
+        The trade-close saga *issues* a reserve lock and the lifecycle worker
+        *sweeps* expired quotas; two separate engines would sweep a different
+        reservation table than the one the saga wrote, so a TTL sweep could
+        never expire a real lock.  Built lazily, cached on ``_quota_engine`` and
+        dropped by ``reset_v21_state`` so a clean slate re-derives it.
+        """
+        engine = getattr(self, "_quota_engine", None)
+        if engine is None:
+            try:
+                engine = VirtualMarginQuotaEngine(
+                    self.ledger, kill_latch=getattr(self, "kill_latch", None)
+                )
+            except Exception:  # pragma: no cover - defensive
+                engine = None
+            self._quota_engine = engine
+        return engine
+
+    @property
     def profit_split_saga(self) -> ProfitSplitSagaCoordinator:
         saga = getattr(self, "_profit_split_saga", None)
         if saga is None:
@@ -294,26 +491,23 @@ class V21ControlPlaneMixin:
                     self.ledger,
                     outbox=getattr(self, "outbox", None),
                     firewall=self.firewall,
-                    signer=getattr(self.oms, "signer", None),
+                    # V2.7 (PART 4.3): the sweep must be signed by the Ring 0
+                    # firewall's signer -- the one that already enforces the
+                    # whitelist and the notional cap -- not by the OMS's.
+                    signer=getattr(self.firewall, "signer", None),
                     kill_latch=self.kill_latch,
                     allow_network=False,
                 )
             except Exception:  # pragma: no cover - sweeper is optional in isolation
                 sweeper = None
-            quota_engine = None
-            try:
-                quota_engine = VirtualMarginQuotaEngine(
-                    self.ledger, kill_latch=self.kill_latch
-                )
-            except Exception:  # pragma: no cover - defensive
-                quota_engine = None
             saga = ProfitSplitSagaCoordinator(
                 ledger=self.ledger,
                 journal=self.state_journal,
                 split_engine=DynamicFundSplitEngine(self.ledger),
                 pacing=getattr(self.missions, "pacing", None),
                 sweeper=sweeper,
-                quota_engine=quota_engine,
+                # V2.7 (PART 4.3): one engine, shared with the lifecycle sweep.
+                quota_engine=self.quota_engine,
             )
             self._profit_split_saga = saga
         return saga
@@ -338,7 +532,10 @@ class V21ControlPlaneMixin:
                     self.ledger,
                     outbox=getattr(self, "outbox", None),
                     firewall=self.firewall,
-                    signer=getattr(self.oms, "signer", None),
+                    # V2.7 (PART 4.3): the sweeper signs with the firewall's
+                    # signer -- the Ring 0 gate that owns the whitelist and the
+                    # notional cap -- never the OMS's.
+                    signer=getattr(self.firewall, "signer", None),
                     kill_latch=self.kill_latch,
                     allow_network=False,
                 )
@@ -388,6 +585,32 @@ class V21ControlPlaneMixin:
             analytics = PerformanceAnalytics()
             self._performance_analytics = analytics
         return analytics
+
+    def _invalidate_analytics(self) -> None:
+        """Force the performance-report cache to miss after the money moved.
+
+        The report cache is content-keyed, so an edited row set misses on its
+        own -- but a settlement replay, a NAV rebase, a deposit or a clean slate
+        is not always visible in the rows.  ``invalidate`` is the explicit hook
+        ``PerformanceAnalytics`` documents for exactly these events.  Never
+        raises: analytics is a read surface and must not be able to fail a trade
+        close or a deposit.
+        """
+        analytics = getattr(self, "_performance_analytics", None)
+        if analytics is None:
+            try:
+                analytics = self.performance_analytics
+            except Exception:  # pragma: no cover - analytics is optional
+                return
+        for name in ("invalidate", "cache_clear", "reset"):
+            hook = getattr(analytics, name, None)
+            if not callable(hook):
+                continue
+            try:
+                hook()
+            except Exception:  # pragma: no cover - a cache drop never raises
+                pass
+            return
 
     # ------------------------------------------------------------------
     # V2.3 PART 3: concept-drift telemetry (Ring 2, ADWIN-lite)
@@ -474,17 +697,19 @@ class V21ControlPlaneMixin:
         return autopilot
 
     def _exchange_calendar_v21(self) -> Any:
+        """The real ``core.exchange_calendar`` *module* (``G3`` session gate).
+
+        ``MultiTrancheAutopilot`` duck-types its calendar: ``is_open``,
+        ``session_open``/``open_at`` and ``session_for``.  The module exposes
+        exactly ``is_open`` and ``session_for``; no calendar *class* exists, so
+        the previous ``ExchangeCalendar()`` fallback always ended in ``None`` and
+        silently disabled the session gate for the whole autopilot.  Import the
+        module and hand it over -- ``None`` only on a genuine import failure.
+        """
         try:
-            from core.exchange_calendar import default_exchange_calendar
-
-            return default_exchange_calendar()
+            return importlib.import_module("core.exchange_calendar")
         except Exception:  # pragma: no cover - a calendar is advisory, never fatal
-            try:
-                from core.exchange_calendar import ExchangeCalendar
-
-                return ExchangeCalendar()
-            except Exception:
-                return None
+            return None
 
     def reset_v21_state(self) -> dict[str, Any]:
         """Clean-slate hook: zero every V2.1 component *and* its journal section.
@@ -533,6 +758,27 @@ class V21ControlPlaneMixin:
                 report["performance_analytics"] = analytics.reset()
             except Exception:  # pragma: no cover - defensive
                 report["performance_analytics"] = {"reset": False}
+        # V2.7 (PART 3.6b): even an analytics instance that was never built must
+        # not keep an answer from the pre-reset workspace.
+        self._invalidate_analytics()
+
+        # V2.7 (PART 4.3): the trade-close saga and the lifecycle worker share
+        # exactly one quota engine.  A clean slate therefore drops both caches
+        # together and lets the next access rebuild them as a matched pair --
+        # re-pointing only one would leave a saga locking reserves into a table
+        # the worker never sweeps.
+        self._quota_engine = None
+        self._profit_split_saga = None
+        worker = getattr(self, "_lifecycle_worker", None)
+        if worker is not None:
+            # A worker that is already running (and owns the scheduled task) is
+            # re-pointed rather than dropped: replacing it would orphan the live
+            # scheduler task while leaving it on the stale engine.
+            try:
+                worker.quota_engine = self.quota_engine
+            except Exception:  # pragma: no cover - a frozen worker keeps its shape
+                pass
+        report["quota_engine"] = "REBUILT"
 
         # V2.3 (PART 2.1): Tier-1 working memory (retry ladder, bar snapshots,
         # agent Q&A threads) is volatile context, so a workspace reset must zero
@@ -574,6 +820,17 @@ class V21ControlPlaneMixin:
             self._cold_start_reconciler = reconciler
         return reconciler
 
+    def _lifecycle_reconciliation(self) -> Any:
+        """The worker's reconciliation hook, or ``None`` without a reconciler.
+
+        Preserves the old "no reconciler, no job" behaviour on an install whose
+        Ring 0 library is absent, while a normal install gets the real ``G12``
+        path on a cadence instead of a permanently skipped job.
+        """
+        if self._get_cold_start_reconciler() is None:  # pragma: no cover - headless
+            return None
+        return _LifecycleReconciliationAdapter(self)
+
     @property
     def lifecycle_worker(self) -> NiosLifecycleWorker:
         worker = getattr(self, "_lifecycle_worker", None)
@@ -590,11 +847,16 @@ class V21ControlPlaneMixin:
                 monitor = None
             worker = NiosLifecycleWorker(
                 alert_center=self.alert_center,
-                quota_engine=VirtualMarginQuotaEngine(self.ledger, kill_latch=self.kill_latch),
+                # V2.7 (PART 4.3): share the saga's engine -- the sweep must see
+                # the reservations the saga actually issued.
+                quota_engine=self.quota_engine,
                 drift_monitor=monitor,
                 totp_renewal=totp,
                 connector=self.connectors,
-                reconciliation=None,
+                # V2.7 (PART 4.3): a scheduled job that skipped forever because
+                # the reconciler has no ``.run`` is now wired to the real ``G12``
+                # path through the adapter.
+                reconciliation=self._lifecycle_reconciliation(),
                 enabled=bool(self.runtime_settings.settings.lifecycle_enabled),
                 totp_warn_hours=int(self.runtime_settings.settings.alert_totp_warn_hours),
                 working_memory=getattr(self, "working_memory", None),
@@ -634,7 +896,45 @@ class V21ControlPlaneMixin:
             worker = getattr(self, "_lifecycle_worker", None)
             if worker is not None:
                 worker.enabled = bool(self.runtime_settings.settings.lifecycle_enabled)
-        return self._envelope({"page": "settings.update", **report})
+        # V2.7: a persisted risk knob that never reaches the live component is
+        # theatre.  Propagate every live-relevant value into the object that
+        # actually enforces it, and report what moved.
+        propagated = self._propagate_live_settings(patch)
+        return self._envelope(
+            {"page": "settings.update", "propagated": propagated, **report}
+        )
+
+    def _propagate_live_settings(self, patch: Mapping[str, Any]) -> list[str]:
+        """Push changed settings into the already-built runtime components.
+
+        Returns the list of component names that were actually touched so the
+        operator can see the change took effect rather than assuming it did.
+        """
+        settings = self.runtime_settings.settings
+        touched: list[str] = []
+        if "max_drawdown_bps" in patch:
+            drawdown = getattr(getattr(self, "oms", None), "drawdown", None)
+            if drawdown is not None:
+                drawdown.max_drawdown_bps = float(settings.max_drawdown_bps)
+                touched.append("SmartOMS.drawdown")
+        if "alert_slippage_bps" in patch:
+            recorder = getattr(self, "_post_mortem_recorder", None)
+            if recorder is None:
+                recorder = self.post_mortem
+            recorder.slippage_threshold_bps = float(settings.alert_slippage_bps)
+            touched.append("PostMortemRecorder")
+        if "autopilot_max_symbols" in patch:
+            autopilot = getattr(self, "_multi_tranche_autopilot", None)
+            if autopilot is not None:
+                autopilot.max_symbols = int(settings.autopilot_max_symbols)
+                touched.append("MultiTrancheAutopilot")
+        if "alert_totp_warn_hours" in patch or "lifecycle_enabled" in patch:
+            worker = getattr(self, "_lifecycle_worker", None)
+            if worker is not None:
+                worker.totp_warn_hours = int(settings.alert_totp_warn_hours)
+                worker.enabled = bool(settings.lifecycle_enabled)
+                touched.append("NiosLifecycleWorker")
+        return touched
 
     @staticmethod
     def live_critical_patch(patch: Mapping[str, Any]) -> bool:
@@ -701,12 +1001,21 @@ class V21ControlPlaneMixin:
     # G8: performance analytics
     # ------------------------------------------------------------------
     def performance_rows(self) -> list[dict[str, Any]]:
-        """Build integer-micro performance rows from the durable logbook.
+        """Build integer-micro performance rows from every *settled* record.
 
-        The logbook is the only settled trade record the cockpit owns, so it is
-        the honest source: NAV is walked backwards from the live silo NAV by the
-        settled P&L of each entry, which makes the curve reconcile to the ledger
-        by construction instead of by hope.
+        Two honest sources feed one curve:
+
+        * the durable logbook -- the cockpit's structured trade record;
+        * every **settled** ``ProfitSplitSagaCoordinator`` close, so a real
+          closed trade shows up in the analytics even when nobody typed it into
+          the logbook.
+
+        The saga rows are deduplicated against the logbook rows on a stable
+        identity (``saga_id`` / ``idempotency_key`` / ``trade_id``), because a
+        close that is recorded twice is still one trade.  NAV is walked
+        backwards from the live silo NAV by the settled P&L of each entry, which
+        makes the curve reconcile to the ledger by construction instead of by
+        hope.
         """
         try:
             page = self.logbook_page()
@@ -714,7 +1023,7 @@ class V21ControlPlaneMixin:
             page = {}
         entries = page.get("entries") if isinstance(page, Mapping) else None
         if not isinstance(entries, Sequence):
-            return []
+            entries = ()
         current_nav = 0
         try:
             for silo_id in self.registry.silo_ids():
@@ -722,6 +1031,8 @@ class V21ControlPlaneMixin:
         except Exception:  # pragma: no cover - defensive
             current_nav = 0
         parsed: list[dict[str, Any]] = []
+        #: Identity tokens already represented by the ledger/logbook rows.
+        seen: set[str] = set()
         for entry in entries:
             if not isinstance(entry, Mapping):
                 continue
@@ -734,6 +1045,8 @@ class V21ControlPlaneMixin:
                 ts = int(entry.get("recorded_at_ns", 0))
             except (TypeError, ValueError):
                 ts = 0
+            trade_id = str(entry.get("entry_id", ""))
+            seen |= _performance_identities(trade_id, entry.get("idempotency_key"))
             parsed.append(
                 {
                     "ts_utc_ns": ts,
@@ -741,7 +1054,35 @@ class V21ControlPlaneMixin:
                     "silo": str(entry.get("silo", "")),
                     "mission_id": str(entry.get("mission_id", "") or ""),
                     "tranche_id": str(entry.get("tranche_id", "") or ""),
-                    "trade_id": str(entry.get("entry_id", "")),
+                    "trade_id": trade_id,
+                }
+            )
+        for record in self._settled_saga_closes():
+            trade_id = str(record.get("idempotency_key") or record.get("saga_id") or "")
+            identities = _performance_identities(
+                record.get("saga_id"), record.get("idempotency_key"), trade_id
+            )
+            if identities & seen:
+                # Already booked once: a saga that mirrors a ledger/logbook row
+                # must not be counted a second time.
+                continue
+            try:
+                ts = int(
+                    record.get("updated_at_utc_ns") or record.get("created_at_utc_ns") or 0
+                )
+            except (TypeError, ValueError):
+                ts = 0
+            if ts <= 0 or not trade_id:
+                continue
+            seen |= identities
+            parsed.append(
+                {
+                    "ts_utc_ns": ts,
+                    "pnl_micros": int(record.get("realized_net_micros", 0) or 0),
+                    "silo": str(record.get("silo", "")),
+                    "mission_id": str(record.get("mission_id", "") or ""),
+                    "tranche_id": str(record.get("tranche_id", "") or ""),
+                    "trade_id": trade_id,
                 }
             )
         parsed.sort(key=lambda row: (row["ts_utc_ns"], row["trade_id"]))
@@ -752,6 +1093,32 @@ class V21ControlPlaneMixin:
             running += int(row["pnl_micros"])
             rows.append({**row, "nav_micros": int(running)})
         return rows
+
+    def _settled_saga_closes(self) -> list[dict[str, Any]]:
+        """Terminal, committed saga records (never a parked or rolled-back one).
+
+        ``COMPENSATED`` / ``COMPENSATION_PARTIAL`` closes are deliberately
+        excluded: the money was rolled back, so booking their realized net would
+        inflate the curve with P&L that never settled.
+        """
+        saga = getattr(self, "_profit_split_saga", None)
+        if saga is None:
+            try:
+                saga = self.profit_split_saga
+            except Exception:  # pragma: no cover - saga is optional in isolation
+                return []
+        try:
+            records = saga.records()
+        except Exception:  # pragma: no cover - a broken saga never kills analytics
+            return []
+        settled: list[dict[str, Any]] = []
+        for record in records:
+            if not isinstance(record, Mapping):
+                continue
+            if str(record.get("state", "")).upper() not in SETTLED_SAGA_STATES:
+                continue
+            settled.append(dict(record))
+        return settled
 
     def v21_analytics_performance(
         self,
@@ -839,23 +1206,13 @@ class V21ControlPlaneMixin:
 
     def v21_reconciliation_run(self, *, dry_run: bool = False) -> dict[str, Any]:
         snapshots: list[Any] = []
+        #: Venues that could not be read at all.  One unreachable venue must not
+        #: abort the whole comparison: the reachable venues are reconciled and the
+        #: skipped ones are named in the payload instead of hidden.
+        unavailable: list[dict[str, str]] = []
         try:
             from ring0_vault.ibor.cold_start_reconciler import BrokerSnapshot
-
-            for silo_id in self.registry.silo_ids():
-                positions = self.connectors.fetch_positions(silo=silo_id)
-                for row in positions.get("positions", ()):
-                    symbol = str(row.get("symbol", ""))
-                    if not symbol or int(row.get("qty_micros", 0)) == 0:
-                        continue
-                    snapshots.append(
-                        BrokerSnapshot(
-                            silo=str(silo_id),
-                            symbol=symbol,
-                            qty_micros=int(row.get("qty_micros", 0)),
-                        )
-                    )
-        except Exception as exc:  # pragma: no cover - a broken probe is reported
+        except Exception as exc:  # pragma: no cover - Ring 0 is always present
             return self._envelope(
                 {
                     "page": "reconciliation.run",
@@ -865,6 +1222,28 @@ class V21ControlPlaneMixin:
                     "as_of_utc_ns": time.time_ns(),
                 }
             )
+        for silo_id in self.registry.silo_ids():
+            try:
+                positions = self.connectors.fetch_positions(silo=silo_id)
+            except Exception as exc:  # noqa: BLE001 - one dead venue is not the book
+                unavailable.append(
+                    {
+                        "silo": str(silo_id),
+                        "reason": f"{type(exc).__name__}: {exc}"[:200],
+                    }
+                )
+                continue
+            for row in positions.get("positions", ()):
+                symbol = str(row.get("symbol", ""))
+                if not symbol or int(row.get("qty_micros", 0)) == 0:
+                    continue
+                snapshots.append(
+                    BrokerSnapshot(
+                        silo=str(silo_id),
+                        symbol=symbol,
+                        qty_micros=int(row.get("qty_micros", 0)),
+                    )
+                )
         reconciler = self._get_cold_start_reconciler()
         if reconciler is None:
             return self._envelope(
@@ -873,6 +1252,7 @@ class V21ControlPlaneMixin:
                     "ran": False,
                     "reason": "NO_RECONCILER_ATTACHED",
                     "snapshot_count": len(snapshots),
+                    "unavailable_silos": unavailable,
                     "dry_run": bool(dry_run),
                     "as_of_utc_ns": time.time_ns(),
                 }
@@ -885,11 +1265,14 @@ class V21ControlPlaneMixin:
                     "dry_run": True,
                     "snapshot_count": len(snapshots),
                     "would_classify": len(snapshots),
+                    "unavailable_silos": unavailable,
                     "as_of_utc_ns": time.time_ns(),
                 }
             )
         report = reconciler.reconcile(snapshots)
         payload = report.to_dict() if hasattr(report, "to_dict") else {"value": report}
+        payload.setdefault("unavailable_silos", unavailable)
+        payload.setdefault("snapshot_count", len(snapshots))
         if payload.get("frozen_silos"):
             try:
                 self.alert_center.raise_alert(
@@ -1073,11 +1456,21 @@ class V21ControlPlaneMixin:
                 status_code=409,
                 detail="GLOBAL_HALTED: a hot kill latch blocks any new tranche",
             )
-        report = self.multi_tranche_autopilot.run_cycle(
-            now_ns=request.now_ns,
-            tranches=request.tranches,
-            mission_id=request.mission_id,
-        )
+        autopilot = self.multi_tranche_autopilot
+        run_cycle = autopilot.run_cycle
+        kwargs: dict[str, Any] = {
+            "now_ns": request.now_ns,
+            "tranches": request.tranches,
+            "mission_id": request.mission_id,
+        }
+        # V2.7 (PART 3.6c): a narrowed universe is a *filter*, so it must reach
+        # the scanner instead of being silently widened back to 274 symbols.  The
+        # keyword is only passed when both the request model and the orchestrator
+        # expose it, so an older orchestrator keeps the exact same call.
+        symbols = getattr(request, "symbols", None) or None
+        if symbols is not None and _accepts_keyword(run_cycle, "symbols"):
+            kwargs["symbols"] = list(symbols)
+        report = run_cycle(**kwargs)
         dispatched = report.get("dispatched_count", 0)
         try:
             self.alert_center.raise_alert(
@@ -1133,6 +1526,9 @@ class V21ControlPlaneMixin:
             net_micros=int(saga.get("realized_net_micros", 0) or 0),
             notional_micros=int(request.notional_micros),
         )
+        # V2.7 (PART 3.6b): a settled close changes the performance row set, so
+        # the cached report is dropped at the event rather than served stale.
+        self._invalidate_analytics()
         self._after_trade_close(saga)
         return self._envelope(
             {"page": "trades.close", "saga": saga, "deduplicated": bool(saga.get("deduplicated"))}
@@ -1375,37 +1771,9 @@ def register_v2_1_routes(
 ) -> None:
     """Attach every V2.1 endpoint and the G11 CSRF middleware."""
 
-    @app.middleware("http")
-    async def nios_csrf_guard(request: Request, call_next: Any) -> Any:
-        path = request.url.path
-        if (
-            request.method in CSRF_SAFE_METHODS
-            or not path.startswith("/api/v2/")
-            or path in CSRF_EXEMPT_PATHS
-            or any(path.startswith(prefix) for prefix in CSRF_EXEMPT_PREFIXES)
-        ):
-            return await call_next(request)
-        header_session = (request.headers.get("X-NIOS-Session") or "").strip()
-        if header_session:
-            # The header transport cannot be produced by a cross-site form post,
-            # so it is not a CSRF vector.
-            return await call_next(request)
-        cookie = request.cookies.get("nios_session")
-        if not cookie:
-            # Unauthenticated: let the route answer with its own 401.
-            return await call_next(request)
-        provided = (request.headers.get(CSRF_HEADER) or "").strip()
-        expected = csrf_token_for(cookie)
-        if not provided or not secrets.compare_digest(provided, expected):
-            return JSONResponse(
-                status_code=403,
-                content={
-                    "detail": "CSRF_TOKEN_MISSING_OR_INVALID",
-                    "csrf_header": CSRF_HEADER,
-                    "hint": "call GET /api/v2/auth/session with the cookie session to obtain csrf_token",
-                },
-            )
-        return await call_next(request)
+    # V2.7: pure ASGI (never ``BaseHTTPMiddleware``) so SSE responses are
+    # streamed straight through instead of being buffered by a task group.
+    app.add_middleware(NiosCsrfASGIMiddleware)
 
     # ---- G8 analytics -------------------------------------------------
     @app.get("/api/v2/analytics/performance")

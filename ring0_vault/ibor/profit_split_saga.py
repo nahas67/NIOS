@@ -38,8 +38,11 @@ from core.schemas import SplitPolicy, VaultName
 from ring0_vault.ibor.ledger_outbox import (
     MICROS_PER_UNIT,
     TAX_ESCROW_ACCOUNT,
+    AccountCode,
     DynamicFundSplitEngine,
     IBORLedger,
+    LedgerError,
+    OverdraftError,
     TransferCode,
     to_micros,
 )
@@ -105,6 +108,15 @@ SAGA_JOURNAL_KEY: str = "profit_split_sagas"
 #: Sagas kept in the journal document (bounded so the journal cannot grow forever).
 MAX_SAGA_RECORDS: int = 256
 
+#: ``A5``: the statutory drag is accrued into the ledger's fee/tax bucket.  It is
+#: deliberately **not** ``TAX_ESCROW``: that account holds the split's own tax
+#: leg, and mixing a fill charge into it would make the split's escrow
+#: un-reconcilable against ``SplitResult.tax_escrow_micros``.
+FEE_TAX_ACCRUAL_ACCOUNT: str = str(AccountCode.FEES)
+
+#: The account the statutory escrow is debited from when the P&L hub can pay.
+STATUTORY_SOURCE_ACCOUNTS: tuple[str, ...] = (str(AccountCode.PNL), "CASH")
+
 _NS_PER_SECOND = 1_000_000_000
 
 
@@ -135,6 +147,9 @@ class TradeCloseSaga:
     split: dict[str, Any] | None = None
     sweep: dict[str, Any] | None = None
     reserve_lock: dict[str, Any] | None = None
+    #: ``A4``: the pacing mutation this close booked, so the cockpit can prove
+    #: the mission actually advanced instead of only claiming it did.
+    pacing: dict[str, Any] | None = None
     liquidity_available_at_utc_ns: int | None = None
     cross_border_wire_bps: float = 0.0
     created_at_utc_ns: int = 0
@@ -192,6 +207,7 @@ class TradeCloseSaga:
             "split": self.split,
             "sweep": self.sweep,
             "reserve_lock": self.reserve_lock,
+            "pacing": self.pacing,
             "liquidity_available_at_utc_ns": self.liquidity_available_at_utc_ns,
             "cross_border_wire_bps": float(self.cross_border_wire_bps),
             "created_at_utc_ns": int(self.created_at_utc_ns),
@@ -230,6 +246,9 @@ class TradeCloseSaga:
                 if isinstance(row.get("reserve_lock"), Mapping)
                 else None
             ),
+            pacing=(
+                dict(row["pacing"]) if isinstance(row.get("pacing"), Mapping) else None
+            ),
             liquidity_available_at_utc_ns=(
                 int(row["liquidity_available_at_utc_ns"])
                 if row.get("liquidity_available_at_utc_ns") is not None
@@ -263,6 +282,7 @@ class ProfitSplitSagaCoordinator:
         sweeper: CryptoWalletSweeper | None = None,
         quota_engine: VirtualMarginQuotaEngine | None = None,
         cost_engine: StatutoryCostEngine | None = None,
+        alert_center: Any = None,
         regulated_silos: tuple[str, ...] = ("INDIA_ZERODHA_DHAN", "US_IBKR", "FX_MT5"),
         max_records: int = MAX_SAGA_RECORDS,
     ) -> None:
@@ -273,11 +293,19 @@ class ProfitSplitSagaCoordinator:
         self.sweeper = sweeper
         self.quota_engine = quota_engine
         self.cost_engine = cost_engine if cost_engine is not None else StatutoryCostEngine()
+        #: ``G9``: a reachable incident centre.  Optional on purpose -- Ring 0
+        #: must still run headless, but a persistence failure is exactly the kind
+        #: of silent corruption an operator has to hear about.
+        self.alert_center = alert_center
         self.regulated_silos = tuple(str(item) for item in regulated_silos)
         self.max_records = max(8, int(max_records))
         self._lock = threading.RLock()
         self._records: dict[str, TradeCloseSaga] = {}
         self._order: list[str] = []
+        #: ``G1``: a durable saga that could not be written is a lie the next
+        #: restart believes.  Never swallowed -- counted, surfaced and alerted.
+        self.persist_errors: int = 0
+        self.last_persist_error: str | None = None
         self._load()
 
     # -- persistence ------------------------------------------------------
@@ -300,6 +328,9 @@ class ProfitSplitSagaCoordinator:
                 continue
             self._records[record.saga_id] = record
             self._order.append(record.saga_id)
+        # A journal that grew past the retention policy (an older build, a manual
+        # edit) is bounded on the way in as well as on every write.
+        self._prune()
         # A saga that never reached COMPLETED is durably incomplete: mark it so a
         # restart reports the truth instead of silently forgetting it.
         for record in self._records.values():
@@ -307,12 +338,57 @@ class ProfitSplitSagaCoordinator:
                 record.state = "RECOVERED_INCOMPLETE"
                 record.reason = record.reason or "RESTART_BEFORE_TERMINAL_STAGE"
 
+    def _prune(self) -> None:
+        """Keep only the newest ``max_records`` sagas in RAM (insertion order).
+
+        ``_order`` is the insertion log, so the tail is the newest.  Both maps
+        are pruned together: pruning one would either leak memory or make
+        :meth:`records` raise ``KeyError``.
+        """
+        cap = int(self.max_records)
+        overflow = len(self._order) - cap
+        if overflow <= 0:
+            return
+        for saga_id in self._order[:overflow]:
+            self._records.pop(saga_id, None)
+        del self._order[:overflow]
+
     def _persist(self) -> None:
+        self._prune()
         rows = [self._records[saga_id].to_dict() for saga_id in self._order[-self.max_records :]]
         try:
             self.journal.update(**{SAGA_JOURNAL_KEY: rows})
-        except Exception:  # pragma: no cover - journal is best-effort under disk failure
-            pass
+        except Exception as exc:  # noqa: BLE001 - counted, surfaced, never swallowed
+            self.persist_errors += 1
+            self.last_persist_error = f"{type(exc).__name__}: {exc}"
+            self._raise_persist_alert(len(rows))
+
+    def _raise_persist_alert(self, row_count: int) -> None:
+        """Raise ``PERSISTENCE_WRITE_FAILED`` without ever recursing.
+
+        ``AlertCenter`` persists to the same journal, so this call is guarded in
+        its own ``try``: a failing alert write may never take down the saga that
+        was trying to report the failing saga write.
+        """
+        center = self.alert_center
+        raise_alert = getattr(center, "raise_alert", None)
+        if not callable(raise_alert):
+            return
+        try:
+            raise_alert(
+                code="PERSISTENCE_WRITE_FAILED",
+                severity="CRITICAL",
+                source="ring0.profit_split_saga",
+                message="the trade-close saga could not be written to the journal",
+                detail={
+                    "persist_errors": int(self.persist_errors),
+                    "last_persist_error": self.last_persist_error,
+                    "pending_rows": int(row_count),
+                    "journal_key": SAGA_JOURNAL_KEY,
+                },
+            )
+        except Exception:  # noqa: BLE001 - an alert must never recurse into a failure
+            return
 
     # -- reading ----------------------------------------------------------
     def records(self, *, limit: int | None = None) -> tuple[dict[str, Any], ...]:
@@ -336,8 +412,12 @@ class ProfitSplitSagaCoordinator:
                 "stages": list(SAGA_STAGES),
                 "journal_key": SAGA_JOURNAL_KEY,
                 "journal_backed": True,
+                "persist_errors": int(self.persist_errors),
+                "last_persist_error": self.last_persist_error,
+                "max_records": int(self.max_records),
                 "crypto_sweeper_attached": self.sweeper is not None,
                 "quota_engine_attached": self.quota_engine is not None,
+                "alert_center_attached": self.alert_center is not None,
                 "cross_border_wire_bps": 0.0,
                 "law": "sec_015 - capital compounds inside its own silo",
             }
@@ -390,7 +470,7 @@ class ProfitSplitSagaCoordinator:
                 )
         gross = int(gross_pnl_micros)
         notional = max(0, int(notional_micros))
-        # ``to_micros`` is the only float->micros door, and it is half-up.
+        # ``to_micros`` is the only float->micros door, and it floors.
         slippage = float(slippage_bps)
         if not (slippage == slippage):  # NaN guard
             slippage = 0.0
@@ -438,9 +518,14 @@ class ProfitSplitSagaCoordinator:
         with self._lock:
             self._records[saga_id] = record
             self._order.append(saga_id)
+            escrow = (
+                {"posted": False, "reason": "CALLER_SUPPLIED_NET_PNL", "amount_micros": 0}
+                if cost is None
+                else self._post_statutory_escrow(record, statutory, stamp)
+            )
             record.checkpoint(
                 "COST_ESCROW",
-                "PREPAID" if cost is None else "BOOKED",
+                "PREPAID" if cost is None else ("BOOKED" if escrow.get("posted") else "FAILED"),
                 now_ns=stamp,
                 detail=(
                     {
@@ -454,12 +539,22 @@ class ProfitSplitSagaCoordinator:
                         "floor_bps": float(cost.floor_bps),
                         "statutory_cost_micros": statutory,
                         "components": {item.key: int(item.micros) for item in cost.components},
-                        "account": TAX_ESCROW_ACCOUNT,
+                        "account": FEE_TAX_ACCRUAL_ACCOUNT,
+                        "escrow_transfer_id": int(escrow.get("transfer_id", 0) or 0),
+                        "escrow_debit": str(escrow.get("debit", "")),
+                        "escrow_posted": bool(escrow.get("posted")),
                         "slippage_bps": round(slippage, 6),
                     }
                 ),
             )
             self._persist()
+            if cost is not None and not escrow.get("posted") and statutory > 0:
+                # The drag could not be booked, so the "realized" figure this
+                # saga would compound is a number the book does not carry.
+                record.state = "COMPENSATION_REQUIRED"
+                record.reason = "COST_ESCROW_FAILED"
+                self._persist()
+                return record.to_dict()
 
             # A loss books its cost and stops: there is nothing to split, sweep
             # or lock, and pretending otherwise would invent capital.
@@ -483,6 +578,12 @@ class ProfitSplitSagaCoordinator:
             )
             record.rollbacks.append(f"REVERSE_SPLIT:{saga_id}")
             self._persist()
+            # ``B6``: the reserve slice the split is about to fund is only
+            # sweepable through the ``CASH`` hub the sweeper inspects.  Read the
+            # reserve cover *before* the split runs, so the custodian can tell a
+            # pre-existing reserve (real custody liquidity) from the slice this
+            # close just booked for itself.
+            reserve_before = self._reserve_cover(token)
 
             split = self.split_engine.apply(token, realized, policy=policy, now_ns=stamp)
             record.split = split.to_dict()
@@ -492,6 +593,10 @@ class ProfitSplitSagaCoordinator:
                 record.checkpoint("PROFIT_SPLIT", "INVARIANT_VIOLATION", now_ns=stamp)
                 self._persist()
                 return record.to_dict()
+            # ``A4``: the mission advances on the REAL net micros, and only after
+            # the split actually posted.  Booking it before the split would let a
+            # failed split still consume the mission's best-day cap.
+            pacing = self._record_pacing(record, realized, stamp)
             record.checkpoint(
                 "PROFIT_SPLIT",
                 "APPLIED" if split.applied else "SKIPPED",
@@ -502,12 +607,15 @@ class ProfitSplitSagaCoordinator:
                     "tax_escrow_micros": int(split.tax_escrow_micros),
                     "scalper_micros": int(split.scalper_micros),
                     "reserve_pct": int(split.reserve_pct),
+                    "pacing": pacing,
                 },
             )
             self._persist()
 
             if token == CRYPTO_SILO:
-                self._crypto_sweep(record, int(split.reserve_micros), stamp)
+                self._crypto_sweep(
+                    record, int(split.reserve_micros), stamp, reserve_before=reserve_before
+                )
             else:
                 record.checkpoint(
                     "CUSTODY_SWEEP",
@@ -541,20 +649,181 @@ class ProfitSplitSagaCoordinator:
 
     # -- stages -----------------------------------------------------------
     def _progress(self, mission_id: str, stamp: int) -> float:
+        """Read-only mission progress (``A4``).
+
+        Before this was a *write*: it called ``record_realized(mission_id, 0)``
+        merely to read ``progress``.  A read on the order path must not touch
+        the pacer, and the real booking happens in :meth:`_record_pacing` after
+        the split posts.
+        """
         if not mission_id:
             return 0.0
         try:
-            if self.pacing.state(mission_id) is None:
-                return 0.0
+            state = self.pacing.state(mission_id)
         except Exception:  # pragma: no cover - defensive
             return 0.0
+        if state is None:
+            return 0.0
         try:
-            state = self.pacing.record_realized(mission_id, 0, now_ns=stamp)
             return float(state.progress)
-        except Exception:  # pragma: no cover - pacing is advisory here
+        except Exception:  # pragma: no cover - a stub pacer is advisory here
             return 0.0
 
-    def _crypto_sweep(self, record: TradeCloseSaga, reserve_micros: int, stamp: int) -> None:
+    def _record_pacing(
+        self, record: TradeCloseSaga, realized_micros: int, stamp: int
+    ) -> dict[str, Any]:
+        """Book the REAL net micros against the mission pacer (``A4``).
+
+        A mission that never advances can never throttle and can never latch
+        ``TARGET_LOCK``, which is the whole point of the pacer.  An unregistered
+        mission (or a caller-supplied stub) is reported, never raised: the trade
+        is already booked at this point and a missing pacer must not unwound it.
+        """
+        out: dict[str, Any] = {
+            "mission_id": str(record.mission_id),
+            "booked_micros": int(realized_micros),
+            "recorded": False,
+        }
+        if not record.mission_id:
+            out["reason"] = "NO_MISSION"
+            record.pacing = out
+            return dict(out)
+        try:
+            state = self.pacing.record_realized(
+                record.mission_id, int(realized_micros), now_ns=stamp
+            )
+        except KeyError:
+            out["reason"] = "MISSION_NOT_REGISTERED"
+            record.pacing = out
+            return dict(out)
+        except Exception as exc:  # noqa: BLE001 - pacing is never a money path
+            out["reason"] = f"PACING_ERROR:{type(exc).__name__}"
+            record.pacing = out
+            return dict(out)
+        out.update(
+            {
+                "recorded": True,
+                "progress": round(float(state.progress), 8),
+                "realized_locked_micros": int(state.realized_locked_micros),
+                "target_locked": bool(state.target_locked),
+                "day_cap_reached": bool(state.day_cap_reached),
+            }
+        )
+        record.pacing = out
+        return dict(out)
+
+    def _post_statutory_escrow(
+        self, record: TradeCloseSaga, statutory_micros: int, stamp: int
+    ) -> dict[str, Any]:
+        """Post the statutory drag as a real two-leg integer transfer (``A5``).
+
+        ``COST_ESCROW`` used to be a metadata claim: the checkpoint said
+        ``BOOKED`` while the book had never seen the money.  The drag is now
+        debited from the external ``REALIZED_PNL`` hub (falling back to ``CASH``
+        when the P&L hub cannot cover it) and credited to ``FEE_TAX_ACCRUAL``, so
+        ``sum(debits) == sum(credits)`` and the split's own ``TAX_ESCROW`` leg
+        stays exactly ``SplitResult.tax_escrow_micros``.
+        """
+        amount = int(statutory_micros)
+        if amount <= 0:
+            return {"posted": False, "reason": "ZERO_STATUTORY", "amount_micros": 0}
+        last_error = ""
+        for debit in STATUTORY_SOURCE_ACCOUNTS:
+            try:
+                transfer = self.ledger.transfer_now(
+                    record.silo,
+                    debit=debit,
+                    credit=FEE_TAX_ACCRUAL_ACCOUNT,
+                    amount_micros=amount,
+                    code=int(TransferCode.CHARGE_ACCRUAL),
+                    now_ns=stamp,
+                )
+            except (OverdraftError, LedgerError) as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                continue
+            transfer_id = int(transfer.transfer_id)
+            record.rollbacks.append(
+                f"REVERSE_COST_ESCROW:{debit}:{transfer_id}:{amount}"
+            )
+            return {
+                "posted": True,
+                "debit": debit,
+                "credit": FEE_TAX_ACCRUAL_ACCOUNT,
+                "amount_micros": amount,
+                "transfer_id": transfer_id,
+            }
+        return {
+            "posted": False,
+            "reason": f"LEDGER_REFUSED:{last_error}",
+            "amount_micros": amount,
+        }
+
+    def _reserve_cover(self, silo: str) -> int:
+        """Reserve-vault liquidity already held before this close (read only)."""
+        try:
+            return max(0, int(self.ledger.available(silo, str(VaultName.RESERVE_YIELD))))
+        except Exception:  # pragma: no cover - defensive
+            return 0
+
+    def _fund_sweep_cash(
+        self, record: TradeCloseSaga, target_micros: int, cover_micros: int, stamp: int
+    ) -> dict[str, Any]:
+        """Move reserve cover into the ``CASH`` hub the sweeper actually reads.
+
+        ``CryptoWalletSweeper.execute`` refuses anything above
+        ``ledger.available(silo, CASH)`` (its ``INSUFFICIENT_CASH`` gate), and
+        ``DynamicFundSplitEngine.apply`` parks the reserve slice in
+        ``RESERVE_YIELD`` -- so the slice was never sweepable.  This moves the
+        shortfall back out of the reserve vault as a balanced integer transfer.
+        It is bounded by the reserve the silo **already** held before this
+        close: a silo with an empty reserve has no spare cash and must report
+        ``NO_SWEEPABLE_CASH`` rather than mint a sweep out of the slice it just
+        booked for itself.
+        """
+        try:
+            available = max(0, int(self.ledger.available(record.silo, CASH_ACCOUNT)))
+        except Exception:  # pragma: no cover - defensive
+            available = 0
+        shortfall = int(target_micros) - available
+        budget = min(
+            max(0, int(shortfall)),
+            max(0, int(cover_micros)),
+        )
+        if budget <= 0:
+            return {"funded": False, "amount_micros": 0, "available_micros": available}
+        try:
+            transfer = self.ledger.transfer_now(
+                record.silo,
+                debit=str(VaultName.RESERVE_YIELD),
+                credit=CASH_ACCOUNT,
+                amount_micros=budget,
+                code=int(TransferCode.PROFIT_RATCHET),
+                now_ns=stamp,
+            )
+        except (OverdraftError, LedgerError) as exc:
+            return {
+                "funded": False,
+                "amount_micros": 0,
+                "available_micros": available,
+                "reason": f"SWEEP_FUNDING_REFUSED:{type(exc).__name__}",
+            }
+        transfer_id = int(transfer.transfer_id)
+        record.rollbacks.append(f"REVERSE_SWEEP_FUNDING:{transfer_id}:{budget}")
+        return {
+            "funded": True,
+            "amount_micros": budget,
+            "available_micros": available + budget,
+            "transfer_id": transfer_id,
+        }
+
+    def _crypto_sweep(
+        self,
+        record: TradeCloseSaga,
+        reserve_micros: int,
+        stamp: int,
+        *,
+        reserve_before: int = 0,
+    ) -> None:
         if self.sweeper is None:
             record.checkpoint(
                 "CUSTODY_SWEEP",
@@ -568,6 +837,12 @@ class ProfitSplitSagaCoordinator:
             available = int(self.ledger.available(record.silo, CASH_ACCOUNT))
         except Exception:  # pragma: no cover - defensive
             available = 0
+        funding = {"funded": False, "amount_micros": 0, "available_micros": available}
+        if available < int(reserve_micros):
+            funding = self._fund_sweep_cash(
+                record, int(reserve_micros), reserve_before, stamp
+            )
+            available = int(funding.get("available_micros", available))
         amount = min(max(0, int(reserve_micros)), available)
         if amount <= 0:
             record.sweep = {
@@ -576,12 +851,17 @@ class ProfitSplitSagaCoordinator:
                 "reason": "NO_SWEEPABLE_CASH",
                 "reserve_micros": int(reserve_micros),
                 "available_micros": available,
+                "funding": dict(funding),
             }
             record.checkpoint(
                 "CUSTODY_SWEEP",
                 "VOIDED",
                 now_ns=stamp,
-                detail={"reason": "NO_SWEEPABLE_CASH", "available_micros": available},
+                detail={
+                    "reason": "NO_SWEEPABLE_CASH",
+                    "available_micros": available,
+                    "funding": dict(funding),
+                },
             )
             self._persist()
             return
@@ -644,6 +924,7 @@ class ProfitSplitSagaCoordinator:
             "transfer_id": int(receipt.transfer_id),
             "signature_present": bool(receipt.signature),
             "intent_sha256": str(intent.compute_digest()),
+            "funding": dict(funding),
         }
         record.liquidity_available_at_utc_ns = int(receipt.liquidity_available_at_utc)
         if receipt.accepted:
@@ -657,6 +938,7 @@ class ProfitSplitSagaCoordinator:
                 "amount_micros": int(amount),
                 "transfer_id": int(receipt.transfer_id),
                 "reason": str(receipt.reason),
+                "funding": dict(funding),
             },
         )
         self._persist()
@@ -738,9 +1020,10 @@ class ProfitSplitSagaCoordinator:
         """Undo a saga in reverse checkpoint order and persist the outcome.
 
         Only the reversals that are actually reversible are attempted: a quoted
-        virtual margin quota is revoked, and a committed sweep's transfer is left
-        to the venue reconciler (its rollback marker is recorded, never executed
-        blind).  The ledger's double-entry conservation is never violated.
+        virtual margin quota is revoked, a posted split is reversed leg by leg in
+        the book, and a committed sweep's transfer is left to the venue
+        reconciler (its rollback marker is recorded, never executed blind).  The
+        ledger's double-entry conservation is never violated.
 
         A reversal that fails leaves the saga in ``COMPENSATION_PARTIAL`` rather
         than claiming ``COMPENSATED``: an operator who is told a saga is undone
@@ -755,6 +1038,16 @@ class ProfitSplitSagaCoordinator:
                 return record.to_dict()
             applied: list[str] = []
             failures: list[str] = []
+            reversed_splits: set[str] = {
+                marker.split(":", 1)[1]
+                for marker in record.rollbacks
+                if marker.startswith("REVERSED_SPLIT:") and ":" in marker
+            }
+            reversed_escrow: set[str] = {
+                marker.split(":", 1)[1]
+                for marker in record.rollbacks
+                if marker.startswith("REVERSED_COST_ESCROW:") and ":" in marker
+            }
             for marker in reversed(list(record.rollbacks)):
                 if marker.startswith("REVOKE_QUOTA:") and self.quota_engine is not None:
                     quota_id = marker.split(":", 1)[1]
@@ -765,8 +1058,45 @@ class ProfitSplitSagaCoordinator:
                             failures.append(f"REVOKE_NOOP:{marker}")
                     except Exception as exc:  # noqa: BLE001 - record, never swallow
                         failures.append(f"REVOKE_FAILED:{marker}:{type(exc).__name__}")
+                elif marker.startswith("REVERSE_SPLIT:"):
+                    # ``G1``: a saga that reverses only metadata has not reversed
+                    # anything.  The four split legs are moved back to ``CASH``
+                    # (and the P&L hub) as balanced integer transfers.
+                    split_saga_id = marker.split(":", 1)[1]
+                    if split_saga_id in reversed_splits:
+                        applied.append(f"ALREADY_REVERSED:{marker}")
+                        continue
+                    ok, detail = self._reverse_split_legs(record, stamp)
+                    if ok:
+                        record.rollbacks.append(f"REVERSED_SPLIT:{split_saga_id}")
+                        reversed_splits.add(split_saga_id)
+                        applied.append(f"LEDGER_REVERSED:{marker}:{detail}")
+                    else:
+                        failures.append(f"LEDGER_REVERSAL_FAILED:{marker}:{detail}")
+                elif marker.startswith("REVERSE_COST_ESCROW:"):
+                    parts = marker.split(":")
+                    transfer_token = parts[2] if len(parts) > 2 else marker
+                    if transfer_token in reversed_escrow:
+                        applied.append(f"ALREADY_REVERSED:{marker}")
+                        continue
+                    ok, detail = self._reverse_cost_escrow(record, parts, stamp)
+                    if ok:
+                        record.rollbacks.append(f"REVERSED_COST_ESCROW:{transfer_token}")
+                        reversed_escrow.add(transfer_token)
+                        applied.append(f"LEDGER_REVERSED:{marker}:{detail}")
+                    else:
+                        failures.append(f"LEDGER_REVERSAL_FAILED:{marker}:{detail}")
+                elif marker.startswith("REVERSE_SWEEP_FUNDING:"):
+                    parts = marker.split(":")
+                    ok, detail = self._reverse_sweep_funding(record, parts, stamp)
+                    if ok:
+                        applied.append(f"LEDGER_REVERSED:{marker}:{detail}")
+                    else:
+                        failures.append(f"LEDGER_REVERSAL_FAILED:{marker}:{detail}")
                 elif marker.startswith("VOID_SWEEP_TRANSFER:"):
                     applied.append(f"RECORDED_NOT_EXECUTED:{marker}")
+                elif marker.startswith("REVERSED_"):
+                    applied.append(f"ALREADY_REVERSED:{marker}")
                 else:
                     applied.append(f"RECORDED:{marker}")
             partial = bool(failures)
@@ -786,6 +1116,113 @@ class ProfitSplitSagaCoordinator:
             )
             self._persist()
             return record.to_dict()
+
+    # -- ledger reversal primitives ---------------------------------------
+    def _reverse_split_legs(
+        self, record: TradeCloseSaga, stamp: int
+    ) -> tuple[bool, str]:
+        """Move every posted split leg back to ``CASH``/``PNL`` (``G1``)."""
+        split = dict(record.split or {})
+        if not split or not split.get("applied"):
+            return True, "NO_SPLIT_POSTED"
+        legs: tuple[tuple[str, int], ...] = (
+            (str(VaultName.LONG_TERM_COMPOUNDER), int(split.get("long_term_micros", 0) or 0)),
+            (str(VaultName.RESERVE_YIELD), int(split.get("reserve_micros", 0) or 0)),
+            (str(VaultName.SPINAL_SCALPER), int(split.get("scalper_micros", 0) or 0)),
+            (TAX_ESCROW_ACCOUNT, int(split.get("tax_escrow_micros", 0) or 0)),
+        )
+        reversed_micros = 0
+        for account, amount in legs:
+            if amount <= 0:
+                continue
+            try:
+                self.ledger.transfer_now(
+                    record.silo,
+                    debit=account,
+                    credit=CASH_ACCOUNT,
+                    amount_micros=amount,
+                    code=int(TransferCode.PROFIT_RATCHET),
+                    now_ns=stamp,
+                )
+            except (OverdraftError, LedgerError) as exc:
+                return False, f"{account}: {type(exc).__name__}: {exc}"
+            except Exception as exc:  # noqa: BLE001 - a reversal must report, not 500
+                return False, f"{account}: {type(exc).__name__}: {exc}"
+            reversed_micros += amount
+        if reversed_micros <= 0:
+            return True, "ZERO_LEGS"
+        # The split was funded from the P&L hub, so the cash it returned is
+        # handed back: a reversal that leaves the silo's CASH inflated has not
+        # restored the book, it has minted working capital.
+        try:
+            self.ledger.transfer_now(
+                record.silo,
+                debit=CASH_ACCOUNT,
+                credit=str(AccountCode.PNL),
+                amount_micros=reversed_micros,
+                code=int(TransferCode.PROFIT_RATCHET),
+                now_ns=stamp,
+            )
+        except (OverdraftError, LedgerError) as exc:
+            return False, f"PNL_RETURN: {type(exc).__name__}: {exc}"
+        except Exception as exc:  # noqa: BLE001 - a reversal must report, not 500
+            return False, f"PNL_RETURN: {type(exc).__name__}: {exc}"
+        return True, f"{reversed_micros} micros"
+
+    def _reverse_cost_escrow(
+        self, record: TradeCloseSaga, parts: list[str], stamp: int
+    ) -> tuple[bool, str]:
+        """Undo a statutory escrow posting (``debit -> credit`` becomes reversed)."""
+        if len(parts) < 4:
+            return False, "MARKER_MALFORMED"
+        debit, _transfer_id, amount_token = parts[1], parts[2], parts[3]
+        try:
+            amount = int(amount_token)
+        except (TypeError, ValueError):
+            return False, "MARKER_MALFORMED"
+        if amount <= 0 or not debit:
+            return True, "NOTHING_TO_REVERSE"
+        try:
+            self.ledger.transfer_now(
+                record.silo,
+                debit=FEE_TAX_ACCRUAL_ACCOUNT,
+                credit=debit,
+                amount_micros=amount,
+                code=int(TransferCode.CHARGE_ACCRUAL),
+                now_ns=stamp,
+            )
+        except (OverdraftError, LedgerError) as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        except Exception as exc:  # noqa: BLE001 - a reversal must report, not 500
+            return False, f"{type(exc).__name__}: {exc}"
+        return True, f"{amount} micros"
+
+    def _reverse_sweep_funding(
+        self, record: TradeCloseSaga, parts: list[str], stamp: int
+    ) -> tuple[bool, str]:
+        """Return reserve cover that was moved into ``CASH`` for a sweep."""
+        if len(parts) < 3:
+            return False, "MARKER_MALFORMED"
+        try:
+            amount = int(parts[2])
+        except (TypeError, ValueError):
+            return False, "MARKER_MALFORMED"
+        if amount <= 0:
+            return True, "NOTHING_TO_REVERSE"
+        try:
+            self.ledger.transfer_now(
+                record.silo,
+                debit=CASH_ACCOUNT,
+                credit=str(VaultName.RESERVE_YIELD),
+                amount_micros=amount,
+                code=int(TransferCode.PROFIT_RATCHET),
+                now_ns=stamp,
+            )
+        except (OverdraftError, LedgerError) as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        except Exception as exc:  # noqa: BLE001 - a reversal must report, not 500
+            return False, f"{type(exc).__name__}: {exc}"
+        return True, f"{amount} micros"
 
     def resolve_pending_sweep(
         self,

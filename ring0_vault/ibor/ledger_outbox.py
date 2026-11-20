@@ -34,6 +34,7 @@ single invariant.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import sqlite3
@@ -227,7 +228,13 @@ def to_micros(value: Any) -> int:
     This is the *only* place a float becomes money.  ``math.floor`` rounding is
     deliberate: never round a debit up, because that would create a micro-unit
     of value that the silo does not own.
+
+    ``bool`` is rejected explicitly: it is a subclass of ``int``, so
+    ``to_micros(True)`` would otherwise silently mint one whole unit of money
+    for a flag that was never an amount.
     """
+    if isinstance(value, bool):
+        raise LedgerError("amount must not be bool")
     if isinstance(value, int):
         micros = value * MICROS_PER_UNIT
     else:
@@ -633,7 +640,8 @@ _SCHEMA: tuple[str, ...] = (
         fee_micros          TEXT NOT NULL,
         opened_ns           INTEGER NOT NULL,
         closed_ns           INTEGER,
-        realized_net_micros TEXT
+        realized_net_micros TEXT,
+        components_json     TEXT NOT NULL DEFAULT '{}'
     )
     """,
     """
@@ -655,10 +663,13 @@ class LedgerStore:
 
     The SQLite database is always opened: it is the write-ahead journal that
     makes the in-memory state machine crash-atomic even when neither TigerBeetle
-    nor PostgreSQL is running.  ``synchronous=NORMAL`` on WAL is an explicit
-    trade: transactions are atomic and crash-consistent (never half-applied),
-    while the fsync of the WAL is amortised by the operating system.  Ring 0
-    calls :meth:`flush` at every broker socket boundary.
+    nor PostgreSQL is running.  A **file-backed** journal runs ``WAL`` with
+    ``synchronous=FULL``: this is the crash-atomicity tier, so the ``COMMIT``
+    that journals a reservation must be on stable storage before the order may
+    leave for a broker socket.  An **in-memory** journal has no disk to fsync and
+    keeps ``MEMORY``/``OFF``, which removes commit syscalls without weakening any
+    real durability guarantee.  Ring 0 still calls :meth:`flush` at every broker
+    socket boundary.
     """
 
     def __init__(
@@ -684,11 +695,16 @@ class LedgerStore:
             self._conn.execute("PRAGMA synchronous=OFF")
         else:
             self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA synchronous=NORMAL")
+            # V2.7: a file-backed journal is the crash-atomic tier.  NORMAL is
+            # lost on an OS-level power failure (only the WAL is durable, not the
+            # commit record), which is not good enough for a reservation that
+            # gates a live order.
+            self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.execute("PRAGMA temp_store=MEMORY")
         self._conn.execute("PRAGMA foreign_keys=ON")
         for statement in _SCHEMA:
             self._conn.execute(statement)
+        self._migrate_additive_columns()
 
         # ``probe=False`` is a real contract: the caller asked for the local ACID
         # journal and no daemon probe.  It used to be stored *after* an
@@ -699,6 +715,27 @@ class LedgerStore:
             probe_backends() if self.probed else _unprobed_statuses()
         )
         self._warm_statements()
+
+    def _migrate_additive_columns(self) -> None:
+        """Upgrade a journal file that predates a purely additive column.
+
+        ``CREATE TABLE IF NOT EXISTS`` silently leaves an existing ``tax_lots``
+        table untouched, so a database written by an earlier build would keep
+        refusing the itemised statutory breakdown.  The ``PRAGMA table_info``
+        probe is what makes the ``ALTER`` idempotent: a column that is already
+        there is never re-added (SQLite would raise), and an empty table is not
+        rebuilt.
+        """
+        with self._lock:
+            columns = {
+                str(row[1])
+                for row in self._conn.execute("PRAGMA table_info(tax_lots)").fetchall()
+            }
+            if "components_json" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE tax_lots"
+                    " ADD COLUMN components_json TEXT NOT NULL DEFAULT '{}'"
+                )
 
     def _warm_statements(self) -> None:
         """Compile the outbox journal statements off the kill/order hot path."""
@@ -1075,14 +1112,32 @@ class LedgerStore:
             )
 
     def write_tax_lot(self, lot: Mapping[str, Any]) -> None:
+        """Append one tax lot, including its itemised statutory breakdown.
+
+        ``components_micros`` and ``component_bps`` are persisted as canonical
+        JSON (sorted keys, no whitespace) in ``components_json`` so a later audit
+        can prove a cost drag was not a single lump number.  A lot written by a
+        caller that carries no breakdown stores ``{}`` rather than ``NULL``: the
+        column is ``NOT NULL`` and "no breakdown recorded" must be explicit.
+        """
+        components = {
+            "components_micros": {
+                str(key): int(value)
+                for key, value in (lot.get("components_micros") or {}).items()
+            },
+            "component_bps": {
+                str(key): float(value)
+                for key, value in (lot.get("component_bps") or {}).items()
+            },
+        }
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO tax_lots
                     (silo, symbol, side, qty_micros, price_micros, notional_micros,
                      stt_micros, tds_micros, stamp_micros, fee_micros, opened_ns,
-                     closed_ns, realized_net_micros)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     closed_ns, realized_net_micros, components_json)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     lot["silo"],
@@ -1100,6 +1155,7 @@ class LedgerStore:
                     None
                     if lot.get("realized_net_micros") is None
                     else str(int(lot["realized_net_micros"])),
+                    json.dumps(components, sort_keys=True, separators=(",", ":")),
                 ),
             )
 
@@ -1310,6 +1366,11 @@ class IBORLedger:
             self._transfers.clear()
             self._positions.clear()
             self._silos.clear()
+            # V2.7: an accrued SEBI OTR penalty is workspace state, not truth.
+            # Leaving it behind leaked the previous workspace's statutory drag
+            # into the next one, where the cost floor then believed it had
+            # already paid a penalty it had never incurred.
+            self._otr_penalty_micros.clear()
             self._next_transfer_id = 1
             reset_journal = getattr(self.store, "reset_journal", None)
             if callable(reset_journal):
@@ -2708,12 +2769,25 @@ class LiveReconciler:
     # -- reconciliation ---------------------------------------------------
     @staticmethod
     def drift(internal_micros: int, broker_micros: int) -> float:
-        """``|internal - broker| / internal`` (``0.0`` when internal is flat)."""
-        internal = abs(int(internal_micros))
-        broker = abs(int(broker_micros))
-        if internal == 0:
+        """``|internal - broker| / |internal|`` on the **signed** quantities.
+
+        The IBOR is a signed book: a ``+100`` long that the broker reports as a
+        ``-100`` short is off by the whole position, not by zero.  Comparing
+        ``abs(internal) - abs(broker)`` hid exactly that failure -- a flipped
+        direction reported ``0.0`` drift and the silo never froze -- so the
+        difference is taken between the signed quantities while the denominator
+        stays the internal *magnitude* (``drift(+100, -100) == 2.0``, i.e. 200%).
+
+        A flat internal position keeps its original contract: ``0.0`` when the
+        broker also reports zero, and the ``1.0`` "full breach" sentinel when it
+        does not (a position the book does not own cannot be scaled by anything).
+        """
+        internal = int(internal_micros)
+        broker = int(broker_micros)
+        magnitude = abs(internal)
+        if magnitude == 0:
             return 0.0 if broker == 0 else 1.0
-        return abs(internal - broker) / internal
+        return abs(internal - broker) / magnitude
 
     def reconcile(self, silo: str, *, now_ns: int | None = None) -> ReconcileReport:
         stamp = int(now_ns if now_ns is not None else time.time_ns())
@@ -3154,15 +3228,63 @@ class DynamicFundSplitEngine:
 
     def __init__(self, ledger: IBORLedger, *, reserve_floor_micros: int = 0) -> None:
         self.ledger = ledger
-        self._reserve_floor_micros = max(0, int(reserve_floor_micros))
-        self._reserve_pct_floor = 0
+        self._default_reserve_floor_micros = max(0, int(reserve_floor_micros))
+        # V2.7: the accrued floors are **per silo**.  One shared scalar let an
+        # India reserve balance raise the crypto floor, so a silo that had never
+        # compounded anything behaved as if it had already banked the reserve.
+        self._reserve_floor_micros: dict[str, int] = {}
+        self._reserve_pct_floor: dict[str, int] = {}
         self._lock = threading.RLock()
+
+    @staticmethod
+    def _silo_key(silo: str | None) -> str:
+        """Normalise a silo name so two spellings cannot own two floors."""
+        return str(silo or "").strip().upper()
+
+    def _floor_for(self, silo: str | None) -> int:
+        return max(
+            self._default_reserve_floor_micros,
+            int(self._reserve_floor_micros.get(self._silo_key(silo), 0)),
+        )
+
+    def _pct_floor_for(self, silo: str | None) -> int:
+        return int(self._reserve_pct_floor.get(self._silo_key(silo), 0))
 
     @property
     def reserve_floor_micros(self) -> int:
-        return int(self._reserve_floor_micros)
+        """Legacy scalar view: the highest floor across every silo.
 
-    def _weights(self, policy: SplitPolicy) -> tuple[int, int, int, int]:
+        Kept so a report (or a test) that asks "what is the reserve floor" still
+        gets one integer.  It is only a *view*: :meth:`split` and :meth:`apply`
+        always use the calling silo's own floor, never this maximum.
+        """
+        with self._lock:
+            return max(
+                [self._default_reserve_floor_micros, *self._reserve_floor_micros.values()]
+            )
+
+    @property
+    def reserve_floor_micros_by_silo(self) -> dict[str, int]:
+        """The per-silo floors this engine has accrued (a defensive copy)."""
+        with self._lock:
+            return {
+                str(key): int(value) for key, value in self._reserve_floor_micros.items()
+            }
+
+    def reset(self) -> None:
+        """Forget every accrued per-silo floor, as a clean-slate reset must.
+
+        The constructor's ``reserve_floor_micros`` is configuration rather than
+        accrued state, so it survives: only what :meth:`apply` learned from a
+        silo's realised reserve balance is dropped.
+        """
+        with self._lock:
+            self._reserve_floor_micros.clear()
+            self._reserve_pct_floor.clear()
+
+    def _weights(
+        self, policy: SplitPolicy, silo: str | None = None
+    ) -> tuple[int, int, int, int]:
         unlock = policy.unlock_index
         long_pct = max(10, 35 - 5 * unlock)
         reserve_pct = max(policy.reserve_floor_pct, 15 + 3 * unlock)
@@ -3172,19 +3294,28 @@ class DynamicFundSplitEngine:
             reserve_pct += 10
         elif policy.regime == "EXPANSION":
             long_pct += 5
-        reserve_pct = max(self._reserve_pct_floor, reserve_pct)
+        reserve_pct = max(self._pct_floor_for(silo), reserve_pct)
         if long_pct + reserve_pct + tax_pct > 95:
             long_pct = max(0, 95 - reserve_pct - tax_pct)
         scalper_pct = max(0, 100 - long_pct - reserve_pct - tax_pct)
         return long_pct, reserve_pct, tax_pct, scalper_pct
 
     def split(
-        self, realized_net_micros: int, policy: SplitPolicy | None = None
+        self,
+        realized_net_micros: int,
+        policy: SplitPolicy | None = None,
+        *,
+        silo: str | None = None,
     ) -> dict[str, int]:
-        """Pure integer split; the legs always sum back to ``realized``."""
+        """Pure integer split; the legs always sum back to ``realized``.
+
+        ``silo`` selects which per-silo reserve-percentage floor applies.  It is
+        keyword-only and optional so the historical two-argument call stays
+        valid; omitting it means "no silo scoped floor".
+        """
         realized = max(0, int(realized_net_micros))
         active = policy if policy is not None else SplitPolicy()
-        long_pct, reserve_pct, tax_pct, _scalper_pct = self._weights(active)
+        long_pct, reserve_pct, tax_pct, _scalper_pct = self._weights(active, silo)
         long_term = realized * long_pct // 100
         reserve = realized * reserve_pct // 100
         tax = realized * tax_pct // 100
@@ -3217,13 +3348,13 @@ class DynamicFundSplitEngine:
                 reserve_micros=0,
                 tax_escrow_micros=0,
                 scalper_micros=0,
-                reserve_floor_micros=self._reserve_floor_micros,
-                reserve_pct=self._reserve_pct_floor,
+                reserve_floor_micros=self._floor_for(silo),
+                reserve_pct=self._pct_floor_for(silo),
                 cross_border_wire_bps=0.0,
                 policy=active,
             )
         with self._lock:
-            legs = self.split(realized, active)
+            legs = self.split(realized, active, silo=silo)
             self.ledger.fund_cash(str(silo), realized, now_ns=now_ns)
             long_term_transfer = self.ledger.fund_vault(
                 str(silo), VaultName.LONG_TERM_COMPOUNDER, legs["long_term_micros"], now_ns=now_ns
@@ -3245,11 +3376,14 @@ class DynamicFundSplitEngine:
                     now_ns=now_ns,
                 )
                 tax_transfer_id = int(tax_transfer.transfer_id)
-            self._reserve_floor_micros = max(
-                self._reserve_floor_micros,
+            key = self._silo_key(silo)
+            self._reserve_floor_micros[key] = max(
+                int(self._reserve_floor_micros.get(key, 0)),
                 int(self.ledger.balance(str(silo), str(VaultName.RESERVE_YIELD))),
             )
-            self._reserve_pct_floor = max(self._reserve_pct_floor, legs["reserve_pct"])
+            self._reserve_pct_floor[key] = max(
+                int(self._reserve_pct_floor.get(key, 0)), legs["reserve_pct"]
+            )
             return SplitResult(
                 silo=str(silo),
                 applied=True,
@@ -3258,7 +3392,7 @@ class DynamicFundSplitEngine:
                 reserve_micros=legs["reserve_micros"],
                 tax_escrow_micros=legs["tax_escrow_micros"],
                 scalper_micros=legs["scalper_micros"],
-                reserve_floor_micros=self._reserve_floor_micros,
+                reserve_floor_micros=self._floor_for(silo),
                 reserve_pct=legs["reserve_pct"],
                 cross_border_wire_bps=0.0,
                 policy=active,

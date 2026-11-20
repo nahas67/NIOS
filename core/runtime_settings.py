@@ -26,7 +26,8 @@ import threading
 import time
 from typing import Any, Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 __all__ = [
     "CONNECTOR_MODES",
@@ -65,14 +66,21 @@ def _seal(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
-class NiosRuntimeSettings(BaseModel):
+class NiosRuntimeSettings(BaseSettings):
     """The validated runtime document (``G10``).
 
     ``extra="forbid"`` matters: a typo'd key must be a 422, never a silently
-    ignored risk knob.
+    ignored risk knob.  Because this is a real ``BaseSettings`` document, a
+    fresh install can also be seeded from ``NIOS_RUNTIME_*`` environment
+    variables while the journal-backed value stays authoritative once present.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = SettingsConfigDict(
+        env_prefix="NIOS_RUNTIME_",
+        extra="forbid",
+        frozen=True,
+        case_sensitive=False,
+    )
 
     connector_mode: str = Field(default="OFFLINE_REPLAY")
     allow_network: bool = Field(default=False)
@@ -140,6 +148,8 @@ class RuntimeSettingsStore:
         self._lock = threading.RLock()
         self._settings = NiosRuntimeSettings()
         self._revisions: list[dict[str, Any]] = []
+        self.persist_errors: int = 0
+        self.last_persist_error: str | None = None
         self._load()
 
     # -- persistence ------------------------------------------------------
@@ -169,8 +179,9 @@ class RuntimeSettingsStore:
         }
         try:
             self.journal.update(**{RUNTIME_SETTINGS_JOURNAL_KEY: document})
-        except Exception:  # pragma: no cover - best effort under disk failure
-            pass
+        except Exception as exc:  # a disk failure must be visible, never silent
+            self.persist_errors += 1
+            self.last_persist_error = f"{type(exc).__name__}: {exc}"[:400]
 
     # -- reading ----------------------------------------------------------
     @property
@@ -191,6 +202,8 @@ class RuntimeSettingsStore:
             payload["modes"] = list(CONNECTOR_MODES)
             payload["live_armed"] = bool(self._settings.live)
             payload["defaults"] = dict(DEFAULT_RUNTIME_SETTINGS)
+            payload["persist_errors"] = int(self.persist_errors)
+            payload["last_persist_error"] = self.last_persist_error
             return payload
 
     def status(self) -> dict[str, Any]:

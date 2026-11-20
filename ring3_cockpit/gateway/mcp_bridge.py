@@ -643,11 +643,23 @@ class MCPBridge:
 
         @app.post("/api/v2/mcp")
         @app.post("/api/v2/mcp/rpc")
-        def json_rpc(request: dict[str, Any]) -> JSONResponse:
+        def json_rpc(
+            request: dict[str, Any], http_request: Request
+        ) -> JSONResponse:
+            # V2.7: the JSON-RPC transports reach the *same* tools as
+            # ``/api/v2/mcp/call`` -- including the one-way emergency kill
+            # switch -- but never asked for a session.  An anonymous caller
+            # could therefore trip a global halt (or read vault balances) by
+            # POSTing here instead.  Guard every JSON-RPC entry point with the
+            # identical session check.
+            self._require_session(http_request)
             return JSONResponse(self._json_rpc(request))
 
         @app.post("/api/v2/mcp/messages")
-        def messages(request: dict[str, Any]) -> JSONResponse:
+        def messages(
+            request: dict[str, Any], http_request: Request
+        ) -> JSONResponse:
+            self._require_session(http_request)
             return JSONResponse(self._json_rpc(request))
 
         @app.get("/api/v2/mcp/sse")

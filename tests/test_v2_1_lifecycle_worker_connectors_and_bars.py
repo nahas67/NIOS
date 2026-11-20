@@ -733,7 +733,10 @@ def test_option_chain_folds_into_an_iv_gex_surface() -> None:
     assert surface["strike_count"] == 4
     assert surface["spot_micros"] == 185_000_000
     assert surface["atm_iv"] == 0.38
-    assert surface["iv_rank_bps"] == 3800
+    # V2.7: a single chain snapshot has no 52-week window yet, so the rank is
+    # honestly absent instead of echoing the raw 0.38 IV as 3,800 bps.
+    assert surface["iv_rank_bps"] is None
+    assert surface["iv_rank_detail"]["iv_rank_status"] == "INSUFFICIENT_HISTORY"
     assert surface["put_call_ratio"] == round((1800 + 900) / (1200 + 2400), 6)
     assert isinstance(surface["gamma_exposure_micros"], int)
     assert len(surface["surface_sha256"]) == 64

@@ -223,52 +223,61 @@ class DurableConsumer:
         return len(self._state.pending)
 
     def fetch(self, max_msgs: int = 100) -> list[StreamEvent]:
-        """Unacked redeliveries first, then up to ``max_msgs`` new events."""
+        """Unacked redeliveries first, then up to ``max_msgs`` new events.
+
+        Cursor, pending map and ``replay`` share mutable state with the durable
+        log, so the whole read runs under the bus lock: without it a concurrent
+        publish/trim could hand back an event the log no longer holds and leave
+        the pending map pointing at a trimmed sequence.
+        """
         if max_msgs <= 0:
             return []
         state = self._state
         out: list[StreamEvent] = []
-        for seq in sorted(state.pending):
-            if len(out) >= max_msgs:
-                return out
-            out.append(state.pending[seq])
-        seen = set(state.pending)
-        for event in self._bus.replay(
-            self.stream, from_sequence=state.cursor + 1
-        ):
-            if len(out) >= max_msgs:
-                break
-            if event.sequence in seen:
-                continue
-            state.pending[event.sequence] = event
-            seen.add(event.sequence)
-            out.append(event)
+        with self._bus._lock:
+            for seq in sorted(state.pending):
+                if len(out) >= max_msgs:
+                    return out
+                out.append(state.pending[seq])
+            seen = set(state.pending)
+            for event in self._bus.replay(
+                self.stream, from_sequence=state.cursor + 1
+            ):
+                if len(out) >= max_msgs:
+                    break
+                if event.sequence in seen:
+                    continue
+                state.pending[event.sequence] = event
+                seen.add(event.sequence)
+                out.append(event)
         return out
 
     def ack(self, sequence: int) -> None:
         """Acknowledge a message; contiguous acks advance the durable cursor."""
         state = self._state
-        state.pending.pop(int(sequence), None)
-        while True:
-            candidate = state.cursor + 1
-            if candidate in state.pending:
-                break
-            event = self._bus.get_event(self.stream, candidate)
-            if event is None:
-                # The event is no longer retrievable because ``_trim`` removed
-                # it from the log. Everything at or below the sequence the
-                # caller just acknowledged is consumed by definition, so the
-                # cursor can still advance; otherwise it would pin forever and
-                # every already-acked event would be redelivered.
-                if candidate <= int(sequence):
-                    state.cursor = candidate
-                    continue
-                break
-            state.cursor = candidate
+        with self._bus._lock:
+            state.pending.pop(int(sequence), None)
+            while True:
+                candidate = state.cursor + 1
+                if candidate in state.pending:
+                    break
+                event = self._bus.get_event(self.stream, candidate)
+                if event is None:
+                    # The event is no longer retrievable because ``_trim`` removed
+                    # it from the log. Everything at or below the sequence the
+                    # caller just acknowledged is consumed by definition, so the
+                    # cursor can still advance; otherwise it would pin forever and
+                    # every already-acked event would be redelivered.
+                    if candidate <= int(sequence):
+                        state.cursor = candidate
+                        continue
+                    break
+                state.cursor = candidate
 
     def nack(self, sequence: int) -> None:
         """Drop the pending marker so the message is redelivered."""
-        self._state.pending.pop(int(sequence), None)
+        with self._bus._lock:
+            self._state.pending.pop(int(sequence), None)
 
     def ack_all(self) -> int:
         acked = 0
@@ -600,6 +609,11 @@ class JetStreamBus:
         self._nc = None
         self._js = None
         self._lock = asyncio.Lock()
+        #: C7: the live JetStream path has no local log to derive a watermark
+        #: from, so the highest sequence this facade has *published* is tracked
+        #: here.  Without it ``staleness()`` reported infinite staleness against
+        #: a real NATS daemon.
+        self._published_high_water: dict[str, int] = {s: 0 for s in STREAMS}
 
     # -- connection -------------------------------------------------------
     async def connect(self) -> "JetStreamBus":
@@ -666,10 +680,18 @@ class JetStreamBus:
             data = json.dumps(dict(payload), sort_keys=True, separators=(",", ":")).encode()
             ack = await self._js.publish(subject, data, headers={"Nats-Msg-Id": key})
             duplicate = bool(getattr(ack, "duplicate", False))
+            stream = resolve_stream(subject)
+            sequence = int(getattr(ack, "seq", 0) or 0)
+            # C7: a live daemon acknowledges a real stream sequence, so the
+            # watermark is tracked here instead of only inside the loopback bus.
+            if sequence > 0:
+                self._published_high_water[stream] = max(
+                    self._published_high_water.get(stream, 0), sequence
+                )
             return PublishReceipt(
-                stream=resolve_stream(subject),
+                stream=stream,
                 subject=subject,
-                sequence=int(getattr(ack, "seq", 0) or 0),
+                sequence=sequence,
                 idempotency_key=key,
                 duplicate=duplicate,
                 committed=not duplicate,
@@ -706,13 +728,26 @@ class JetStreamBus:
 
     # -- V1.9 (E1): staleness watermark passthrough -----------------------
     def published_high_water(self, stream: str) -> int:
+        """Highest sequence this bus published on ``stream`` (live or loopback).
+
+        A live daemon keeps its log inside the server, so the watermark is the
+        one :meth:`publish_idempotent` recorded on the acknowledgement; asking
+        for a loopback bus here used to *downgrade* a live bus to local mode.
+        """
+        if self.mode == "nats-jetstream":
+            if stream not in STREAMS:
+                raise UnknownStreamError(f"unknown stream {stream!r}")
+            return int(self._published_high_water.get(stream, 0))
         return self._require_local().published_high_water(stream)
 
     def high_water_all(self) -> dict[str, int]:
+        if self.mode == "nats-jetstream":
+            return {stream: int(seq) for stream, seq in self._published_high_water.items()}
         return self._require_local().high_water_all()
 
     def staleness(self, stream: str, applied_seq: int) -> int:
-        return self._require_local().staleness(stream, applied_seq)
+        """``published_high_water - applied_seq``, floored at zero."""
+        return max(0, self.published_high_water(stream) - int(applied_seq))
 
     def _require_local(self) -> LocalJetStreamBus:
         if self.backend is None:

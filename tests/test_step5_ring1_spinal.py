@@ -524,12 +524,15 @@ def test_gate4_thirty_trade_shadow_warmup_then_live(tmp_path, shm_stack):
         assert twin.is_graduated(strategy_id) is (sequence >= REQUIRED_SHADOW_FILLS)
 
         if sequence == REQUIRED_SHADOW_FILLS - 1:
-            cold = store.get_q98_residual(strategy_id, stamp + 1)
+            # V2.7: conformal residuals are stamped with wall-clock UTC ns, so
+            # the read cutoff must be wall clock too (monotonic cannot reach it).
+            cold = store.get_q98_residual(strategy_id, time.time_ns())
             assert cold.count == REQUIRED_SHADOW_FILLS - 1
             assert math.isinf(cold.q98_bps), "Q_0.98 must stay +inf while cold"
 
     # ---- the conformal window is now warm --------------------------------
-    horizon = base + 10**12
+    # V2.7: wall-clock cutoff, matching the persisted ``as_of_ns``.
+    horizon = time.time_ns()
     assert REQUIRED_SHADOW_FILLS == CONFORMAL_MIN_SAMPLES == 30
     assert store.count_trades(strategy_id, horizon) == REQUIRED_SHADOW_FILLS
     window = store.get_q98_residual(strategy_id, horizon)
@@ -608,7 +611,7 @@ def test_gate4_shadow_twin_settles_through_delayed_settlement_worker(tmp_path, s
         )
         assert fill is not None
 
-    assert store.count_trades(strategy_id, base + 10**12) == 5
+    assert store.count_trades(strategy_id, time.time_ns()) == 5
     assert len(worker.settlements_for(strategy_id)) == 5
     # Binance's 16 bps round-trip floor swamps a 2 bps half-spread capture, so
     # every one of these probes is a directional miss and the Darwinian

@@ -537,6 +537,10 @@ class NIOSCoreOrchestrator:
         # never import Ring 0 (the air-gap AST guard enforces that), so the
         # durable SQLite WAL adapter is injected here -- a composition root is
         # the only layer allowed to see both rings.
+        # C3: the durable adapter owns SQLite connections, so the orchestrator
+        # must keep a handle on it to close it at shutdown.  A local-only
+        # binding leaked one WAL file handle per constructed runtime.
+        self._working_memory_store: Any | None = None
         try:
             from ring0_vault.ibor.wal_state_store import WALStateStore, wal_store_path
             from ring2_brain.memory.working_memory import (
@@ -551,9 +555,11 @@ class NIOSCoreOrchestrator:
                 else wal_store_path(self.workspace / "nios_workstation_journal.json")
             )
             working_memory_store = WALStateStore(wal_path)
+            self._working_memory_store = working_memory_store
             register_working_memory_backend(lambda: working_memory_store)
             self.working_memory = WorkingMemoryStore(backend=working_memory_store)
         except Exception:  # pragma: no cover - memory-only fallback, never fatal
+            self._working_memory_store = None
             self.working_memory = None
         self.control.working_memory = self.working_memory
         if self._clean_slate:
@@ -582,7 +588,11 @@ class NIOSCoreOrchestrator:
             except Exception:  # pragma: no cover - defensive
                 disarmed = 0
         self._cards.clear()
-        self.mirror = ConformalMirror()
+        # C1: swapping only ``self.mirror`` left the gate, the firewall (which
+        # reads its residual window *through* its gate) and the Ring 3 control
+        # plane pointing at the old 60-fill seeded window, so a "clean slate"
+        # still reported a finite ``Q_0.98`` and could still sign.
+        self._reset_conformal_mirror()
         self._verdicts.clear()
         self._last_gate_card = None
         self._last_live_verdict = None
@@ -599,6 +609,11 @@ class NIOSCoreOrchestrator:
         if control is not None:
             control._clean_slate_active = True  # noqa: SLF001
             control._autopilot_override = False  # noqa: SLF001
+        # C2: the copula shield turns exposure into heat *percentages* of total
+        # NAV, so a stale NAV silently rescales every silo's 25% cap.  The
+        # double-entry ledger is the only authority; the demo funding that every
+        # downstream constructor needed is gone by now, so this is 0.
+        shield_nav_micros = self._sync_shield_nav()
         try:
             self.token_ledger.reset()
         except Exception:  # pragma: no cover - ledger may be immutable
@@ -622,6 +637,11 @@ class NIOSCoreOrchestrator:
             "leases_disarmed": disarmed,
             "shadow_fills": int(self.twin.shadow_fill_count(self.strategy_id)),
             "live_fills": 0,
+            "conformal_mirror": {
+                "shadow_fills": int(self.mirror.window(self.strategy_id).shadow_fills),
+                "calibrated": bool(self.mirror.window(self.strategy_id).is_warm),
+            },
+            "shield_nav_micros": int(shield_nav_micros),
             "token_spend_usd": float(getattr(self.token_ledger, "spend_usd", 0.0) or 0.0),
             "autopilot": False,
             "orders": [],
@@ -629,6 +649,71 @@ class NIOSCoreOrchestrator:
             "backtest": self._reset_backtest_runs(),
             "working_memory": working_memory_reset,
         }
+
+    def _reset_conformal_mirror(self) -> tuple[str, ...]:
+        """Install a cold :class:`ConformalMirror` and re-point every holder (C1).
+
+        ``Q_0.98`` lives in a mirror object, and three Ring 0 / Ring 3 objects
+        keep their own reference to it:
+
+        * :class:`~ring0_vault.conformal_copula_gate.SplitConformal98Gate`
+          (``self.gate``);
+        * the :class:`~ring0_vault.kernel.firewalls_and_oms.SovereignPreTradeFirewall`,
+          which holds no mirror of its own and reaches the residual window
+          through ``firewall.gate`` -- so rebinding the gate is what clears the
+          firewall too;
+        * :class:`~ring3_cockpit.gateway.control_plane.ControlPlane`, whose
+          ``mirror`` feeds the cockpit and the metrics exporter.
+
+        Rebinding one holder and not the others is why a "clean slate" still
+        reported a finite ``Q_0.98``.  Returns the names actually re-pointed so
+        the reset can be audited.
+        """
+        previous = getattr(self, "mirror", None)
+        self.mirror = ConformalMirror()
+        rebound: list[str] = []
+        for name, holder in (
+            ("gate", getattr(self, "gate", None)),
+            ("firewall.gate", getattr(getattr(self, "firewall", None), "gate", None)),
+            ("firewall", getattr(self, "firewall", None)),
+            ("control", getattr(self, "control", None)),
+        ):
+            if holder is None or holder is previous:
+                continue
+            # ``firewall`` itself carries no mirror; it inherits the gate's.
+            if getattr(holder, "mirror", None) is self.mirror:
+                continue
+            if not hasattr(holder, "mirror"):
+                continue
+            try:
+                holder.mirror = self.mirror
+            except (AttributeError, TypeError):  # pragma: no cover - slotted holder
+                continue
+            rebound.append(name)
+        del previous
+        return tuple(rebound)
+
+    def _sync_shield_nav(self) -> int:
+        """Re-derive the copula shield NAV from the authoritative ledger (C2).
+
+        ``cascadeFragilityIndex`` and the 25% correlated-heat cap are ratios of
+        total NAV, so a shield pointing at a stale or zero NAV mis-sizes every
+        silo.  The double-entry IBOR is the only authority for money in this
+        process, so both the factory reset and a user Paper deposit re-read it.
+        """
+        ledger = getattr(self, "ledger", None)
+        shield = getattr(self, "shield", None)
+        if ledger is None or shield is None:  # pragma: no cover - partial construction
+            return 0
+        try:
+            total_micros = int(ledger.total_nav_micros(self.silos))
+        except Exception:  # pragma: no cover - a ledger without NAV support
+            total_micros = 0
+        try:
+            shield.set_nav(total_micros)
+        except Exception:  # pragma: no cover - defensive
+            pass
+        return int(getattr(shield, "nav_micros", 0) or 0)
 
     def _reset_agent_tasks(self) -> dict[str, Any]:
         control = getattr(self, "control", None)
@@ -670,7 +755,11 @@ class NIOSCoreOrchestrator:
         amount_micros = to_micros(amount_units)
         result = self.ledger.fund_paper_capital(silo, amount_micros, vault=vault)
         self._clean_slate = False
-        return result
+        # C2: the deposit moved total NAV, and the copula shield sizes every
+        # silo's correlated heat against it.
+        report = dict(result)
+        report["shield_nav_micros"] = int(self._sync_shield_nav())
+        return report
 
     # -- properties -------------------------------------------------------
     @property
@@ -1014,8 +1103,21 @@ class NIOSCoreOrchestrator:
         return int(round(notional_micros * net_bps / 10_000.0))
 
     def _settle_live_trade(
-        self, proposal: UnsignedProposal, realized_micros: int, *, now_ns: int
+        self,
+        proposal: UnsignedProposal,
+        realized_micros: int,
+        *,
+        now_ns: int,
+        wall_ns: int | None = None,
     ) -> None:
+        # C4: ``now_ns`` is the Ring 0 **monotonic** dispatch stamp (order
+        # lifecycle, latency, backoff).  Feeding it to the settlement worker
+        # made every persisted bitemporal key a "seconds since boot" value, so
+        # the Tier-2 conformal partitions landed on 1970-01-01.  Every value
+        # that reaches DuckDB/Parquet is wall-clock UTC nanoseconds instead;
+        # ``wall_ns`` lets a deterministic caller pin one.
+        del now_ns
+        stamp_ns = int(wall_ns) if wall_ns is not None else time.time_ns()
         notional_micros = (to_micros(proposal.qty) * to_micros(proposal.limit_price)) // 1_000_000
         realized_bps = (
             realized_micros / float(notional_micros) * 10_000.0
@@ -1033,13 +1135,13 @@ class NIOSCoreOrchestrator:
                 symbol=proposal.symbol,
                 predicted_net_bps=predicted,
                 horizon_ns=0,
-                created_at_ns=now_ns,
+                created_at_ns=stamp_ns,
                 grounding_hash=proposal.grounding_hash,
                 silo=proposal.silo,
                 is_shadow=False,
             )
             self.settlement.settle_prediction(
-                trade_id, realized_bps, now_ns=now_ns, is_shadow=False
+                trade_id, realized_bps, now_ns=stamp_ns, is_shadow=False
             )
         except Exception:  # pragma: no cover - settlement telemetry is non-fatal
             pass
@@ -1048,7 +1150,7 @@ class NIOSCoreOrchestrator:
                 proposal.strategy_id,
                 abs(predicted - realized_bps),
                 is_shadow=False,
-                now_ns=time.time_ns(),
+                now_ns=stamp_ns,
             )
         except Exception:  # pragma: no cover - conformal telemetry is non-fatal
             pass
@@ -1426,6 +1528,17 @@ class NIOSCoreOrchestrator:
             self.data_guard.quarantine.close()
         except Exception:
             pass
+        # C3: the Tier-1 working-memory adapter holds SQLite WAL handles (and
+        # its ``-wal``/``-shm`` sidecars).  Closing it once keeps the file
+        # releasable and stops ``__del__`` from leaking a handle per runtime;
+        # the handle is dropped afterwards so a second ``close()`` is a no-op.
+        store = getattr(self, "_working_memory_store", None)
+        if store is not None:
+            try:
+                store.close()
+            except Exception:  # pragma: no cover - already released
+                pass
+            self._working_memory_store = None
 
     def __enter__(self) -> "NIOSCoreOrchestrator":
         return self

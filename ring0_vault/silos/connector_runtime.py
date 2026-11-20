@@ -38,7 +38,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any, Callable, Mapping, Sequence
 
 from ring0_vault.ibor.ledger_outbox import MICROS_PER_UNIT, to_micros
@@ -75,6 +75,11 @@ BINANCE_WEIGHT_SOFT_CAP: int = 1_000
 ALGO_ID_SILOS: tuple[str, ...] = ("INDIA_ZERODHA_DHAN",)
 
 _NS_PER_SECOND = 1_000_000_000
+
+#: The epsilon ``to_micros`` adds before flooring.  Mirrored here so the
+#: ``Decimal``/string branch lands on the *same* integer as the float branch at a
+#: half-micro boundary (``"1.2345675"`` -> ``1_234_567``, never ``1_234_568``).
+_MICRO_EPSILON: Decimal = Decimal("0.000000001")
 
 
 class ConnectorError(Exception):
@@ -275,11 +280,23 @@ class ConnectorRuntime:
     # ------------------------------------------------------------------
     @staticmethod
     def _quantize(value: Any, *, name: str = "value", allow_negative: bool = False) -> int:
-        """Quantize a venue float/str/Decimal to integer micros (half-up).
+        """Quantize a venue float/str/Decimal to integer micros.
 
-        Anything that is not a finite, representable number is a typed rejection.
-        It is never coerced to ``0``: a silent zero is how a real position becomes
-        an invisible one.
+        The arithmetic mirrors ``ring0_vault.ibor.ledger_outbox.to_micros``
+        exactly -- the Ring 0 source of truth -- instead of inventing a second
+        rounding convention at the venue boundary:
+
+        * ``int`` is already in whole units, so it scales exactly;
+        * everything else is floored after ``* 1_000_000`` plus the same
+          ``1e-9`` guard ``to_micros`` applies, on the *magnitude* (``to_micros``
+          refuses negatives), then re-signed.
+
+        A separate ``ROUND_HALF_UP`` path used to answer ``"1.2345675"`` with
+        ``1_234_568`` while the float ``1.2345675`` answered ``1_234_567``: the
+        same venue number produced two different orders depending on whether the
+        broker serialized it as a string.  Anything that is not a finite,
+        representable number is a typed rejection; it is never coerced to ``0``,
+        because a silent zero is how a real position becomes an invisible one.
         """
         if isinstance(value, bool) or value is None:
             raise ConnectorError("VALUE_UNQUANTIZABLE", f"{name}={value!r}")
@@ -289,8 +306,9 @@ class ConnectorRuntime:
             magnitude = abs(float(value))
             if magnitude >= 9.0e12:  # 9e12 units == 9e18 micros, past int64 comfort
                 raise ConnectorError("VALUE_OUT_OF_RANGE", f"{name}={value!r}")
-            # ``to_micros`` is the single half-up door, and it refuses negatives,
-            # so a signed quantity is quantized on its magnitude and re-signed.
+            # ``to_micros`` is the single float->micros door (floor + 1e-9), and
+            # it refuses negatives, so a signed quantity is quantized on its
+            # magnitude and re-signed.
             micros = int(to_micros(magnitude))
             if value < 0.0:
                 micros = -micros
@@ -304,7 +322,11 @@ class ConnectorRuntime:
                     raise ConnectorError("VALUE_UNQUANTIZABLE", f"{name}={value!r}") from None
                 if not decimal.is_finite():
                     raise ConnectorError("VALUE_UNQUANTIZABLE", f"{name}={value!r}")
-                micros = int((decimal * MICROS_PER_UNIT).to_integral_value(rounding="ROUND_HALF_UP"))
+                negative = decimal < 0
+                scaled = abs(decimal) * MICROS_PER_UNIT + _MICRO_EPSILON
+                micros = int(scaled.to_integral_value(rounding=ROUND_FLOOR))
+                if negative:
+                    micros = -micros
         if not allow_negative and micros < 0:
             raise ConnectorError("VALUE_NEGATIVE", f"{name}={value!r}")
         return micros
@@ -449,10 +471,11 @@ class ConnectorRuntime:
         token = self._silo(silo)
         stamp = int(now_ns if now_ns is not None else time.time_ns())
         with self._lock:
+            transport = self.transports.get(token)
+            self._require_transport(token, transport)
             self._calls += 1
             self._weight(token, stamp=stamp)
             state = self._states[token]
-            transport = self.transports.get(token)
             if self.connector_mode != "OFFLINE_REPLAY" and transport is not None:
                 response = dict(transport("cancel_order", {"op": "cancel_order", "order_id": order_id}) or {})
                 self._absorb_weight(token, response, stamp=stamp)
@@ -479,9 +502,10 @@ class ConnectorRuntime:
         token = self._silo(silo)
         stamp = int(now_ns if now_ns is not None else time.time_ns())
         with self._lock:
+            transport = self.transports.get(token)
+            self._require_transport(token, transport)
             self._calls += 1
             self._weight(token, stamp=stamp)
-            transport = self.transports.get(token)
             if self.connector_mode != "OFFLINE_REPLAY" and transport is not None:
                 response = dict(transport("fetch_open_orders", {"op": "fetch_open_orders"}) or {})
                 self._absorb_weight(token, response, stamp=stamp)
@@ -504,9 +528,10 @@ class ConnectorRuntime:
         token = self._silo(silo)
         stamp = int(now_ns if now_ns is not None else time.time_ns())
         with self._lock:
+            transport = self.transports.get(token)
+            self._require_transport(token, transport)
             self._calls += 1
             self._weight(token, stamp=stamp)
-            transport = self.transports.get(token)
             if self.connector_mode != "OFFLINE_REPLAY" and transport is not None:
                 response = dict(transport("fetch_positions", {"op": "fetch_positions"}) or {})
                 self._absorb_weight(token, response, stamp=stamp)
@@ -519,6 +544,16 @@ class ConnectorRuntime:
                         name="qty",
                         allow_negative=True,
                     )
+                    raw_unrealized = row.get(
+                        "unrealizedPnl", row.get("unrealised", 0.0)
+                    )
+                    unrealized = (
+                        0
+                        if raw_unrealized is None
+                        else self._quantize(
+                            raw_unrealized, name="unrealized", allow_negative=True
+                        )
+                    )
                     self._states[token].positions[symbol] = ConnectorPosition(
                         silo=token,
                         symbol=symbol,
@@ -529,9 +564,10 @@ class ConnectorRuntime:
                         mark_price_micros=self._quantize(
                             row.get("markPrice", row.get("ltp", 0)), name="mark"
                         ),
-                        unrealized_micros=int(
-                            round(float(row.get("unrealizedPnl", row.get("unrealised", 0.0)) or 0.0) * MICROS_PER_UNIT)
-                        ),
+                        # ``NaN``/``inf`` used to escape as a raw ``ValueError``
+                        # out of ``round(float(...) * MICROS_PER_UNIT)``; the
+                        # signed quantizer re-signs and rejects them typed.
+                        unrealized_micros=unrealized,
                         leverage=float(row.get("leverage", 1.0) or 1.0),
                     )
             rows = [position.to_dict() for position in self._states[token].positions.values()]
@@ -547,9 +583,10 @@ class ConnectorRuntime:
         token = self._silo(silo)
         stamp = int(now_ns if now_ns is not None else time.time_ns())
         with self._lock:
+            transport = self.transports.get(token)
+            self._require_transport(token, transport)
             self._calls += 1
             self._weight(token, stamp=stamp)
-            transport = self.transports.get(token)
             if self.connector_mode != "OFFLINE_REPLAY" and transport is not None:
                 response = dict(transport("fetch_balances", {"op": "fetch_balances"}) or {})
                 self._absorb_weight(token, response, stamp=stamp)
@@ -628,6 +665,55 @@ class ConnectorRuntime:
                 "signature_present": bool(receipt.signature),
             }
 
+    def listen_key_keepalive(self, now_ns: int | None = None) -> dict[str, Any]:
+        """Ping the Binance user-data ``listenKey`` (``G4``).
+
+        Binance expires a ``listenKey`` 60 minutes after the last keepalive, and a
+        dead key means the user stream silently stops delivering fills.  The
+        runtime is the only object holding a venue transport, so it owns the
+        ping:
+
+        * ``OFFLINE_REPLAY`` returns the deterministic local acknowledgement and
+          performs **no** I/O (``Rule 3``);
+        * a sandbox/live mode without a transport fails closed with
+          ``TRANSPORT_NOT_CONFIGURED`` instead of pretending the stream is alive.
+        """
+        stamp = int(now_ns if now_ns is not None else time.time_ns())
+        token = "CRYPTO_BINANCE"
+        transport = self.transports.get(token)
+        if self.connector_mode == "OFFLINE_REPLAY":
+            with self._lock:
+                self._calls += 1
+            return {
+                "mode": "OFFLINE_REPLAY",
+                "silo": token,
+                "ok": True,
+                "now_ns": stamp,
+                "source": "offline_replay",
+                "expires_at_utc_ns": stamp + 60 * _NS_PER_SECOND,
+            }
+        self._require_transport(token, transport)
+        with self._lock:
+            self._calls += 1
+            self._weight(token, stamp=stamp)
+            response = dict(
+                transport(
+                    "listen_key_keepalive",
+                    {"op": "listen_key_keepalive", "silo": token, "ts_utc_ns": stamp},
+                )
+                or {}
+            )
+            self._absorb_weight(token, response, stamp=stamp)
+        ok = response.get("ok", response.get("success", True))
+        return {
+            "mode": self.connector_mode,
+            "silo": token,
+            "ok": bool(ok),
+            "now_ns": stamp,
+            "source": "venue_transport",
+            "expires_at_utc_ns": int(response.get("expires_at_utc_ns", 0) or 0),
+        }
+
     def quote(self, *, silo: str, symbol: str, now_ns: int | None = None) -> dict[str, Any]:
         """Deterministic, grounded top-of-book for one instrument."""
         token = self._silo(silo)
@@ -704,6 +790,19 @@ class ConnectorRuntime:
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
+    def _require_transport(
+        self, silo: str, transport: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None
+    ) -> None:
+        """Fail closed when a non-replay mode has no transport attached.
+
+        A sandbox/live call without a transport must never fall back to the
+        local replay book: answering with stale or empty local state is how a
+        live position becomes invisible (``Rule 3`` / ``sec_017``).
+        """
+        if self.connector_mode == "OFFLINE_REPLAY" or transport is not None:
+            return
+        raise ConnectorError("TRANSPORT_NOT_CONFIGURED", f"{silo}:{self.connector_mode}")
+
     def _silo(self, silo: str) -> str:
         token = str(silo or "").strip().upper()
         if token not in RUNTIME_SILOS:

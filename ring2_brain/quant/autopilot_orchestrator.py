@@ -36,7 +36,9 @@ __all__ = [
     "AUTOPILOT_HEAT_CAP_PCT",
     "AUTOPILOT_BUCKET_CAP_PCT",
     "AutopilotCandidate",
+    "LEGACY_FAILURE_MODE_ALIASES",
     "MultiTrancheAutopilot",
+    "SEVERE_FAILURE_MODES",
     "TrancheHeatVerdict",
 ]
 
@@ -53,12 +55,44 @@ AUTOPILOT_CORRELATION_THRESHOLD: float = 0.7
 HALF_KELLY_FRACTION: float = 0.5
 
 #: A memorized sizing haircut at or below this blocks the instrument outright.
-MEMORY_BLOCK_MULTIPLIER: float = 0.5
+#: ``EntityMemoryGraph`` caps its combined haircut at ``MAX_COMBINED_PENALTY``
+#: (0.40), so the deepest multiplier it can ever return is ``0.60``: a threshold
+#: of ``0.5`` could never be reached and "the memory blocks the instrument" was
+#: unreachable code.  ``0.65`` sits just above that floor.
+MEMORY_BLOCK_MULTIPLIER: float = 0.65
+
+#: Failure modes that block outright.  These are the *exact* strings
+#: ``EntityMemoryGraph`` publishes in ``matched_failure_modes`` (see
+#: ``FAILURE_MODE_BY_OUTCOME``); a mode this module invents can never match one.
+SEVERE_FAILURE_MODES: tuple[str, ...] = (
+    "ORDER_REJECTED",
+    "BREAKER_TRIP",
+    "SLIPPAGE_SPIKE",
+)
+
+#: Spellings an older build wrote into memory.  A memorized outcome must keep
+#: blocking after the vocabulary was corrected, so a legacy token is folded onto
+#: its current name for matching while the *reported* reason echoes what the
+#: graph actually said.
+LEGACY_FAILURE_MODE_ALIASES: Mapping[str, str] = {
+    "ORDER_REJECTION": "ORDER_REJECTED",
+    "TRANCH_STOP_OUT": "TRANCHE_STOP_OUT",
+}
 
 
 def _seal(payload: Mapping[str, Any]) -> str:
     body = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _symbol_filter(symbols: Sequence[str] | None) -> frozenset[str] | None:
+    """Normalise an optional ``symbols=`` scope; ``None`` means "the universe"."""
+
+    if symbols is None:
+        return None
+    return frozenset(
+        token for token in (str(item).strip().upper() for item in symbols) if token
+    )
 
 
 @dataclass(slots=True)
@@ -154,7 +188,7 @@ class MultiTrancheAutopilot:
         max_candidates: int = 8,
         max_symbols: int = 274,
         base_weight: float = 0.01,
-        severe_failure_modes: Sequence[str] = ("ORDER_REJECTION", "TRANCH_STOP_OUT", "TRANCHE_STOP_OUT"),
+        severe_failure_modes: Sequence[str] = SEVERE_FAILURE_MODES,
     ) -> None:
         self.registry = registry
         self.gate = gate
@@ -236,7 +270,9 @@ class MultiTrancheAutopilot:
         with self._lock:
             self._cycles += 1
             existing = self._normalise_tranches(tranches)
-            universe, skipped_closed, skipped_blocked = self._scan(stamp)
+            universe, skipped_closed, skipped_blocked = self._scan(
+                stamp, symbols=symbols
+            )
             survivors: list[AutopilotCandidate] = []
             heat_used = sum(float(item["weight"]) for item in existing)
             verdict: Any = None
@@ -336,11 +372,21 @@ class MultiTrancheAutopilot:
     # ------------------------------------------------------------------
     # Stage 1: universe
     # ------------------------------------------------------------------
-    def _scan(self, stamp: int) -> tuple[list[tuple[str, str, float, float]], list[dict[str, Any]], list[dict[str, Any]]]:
+    def _scan(
+        self,
+        stamp: int,
+        *,
+        symbols: Sequence[str] | None = None,
+    ) -> tuple[list[tuple[str, str, float, float]], list[dict[str, Any]], list[dict[str, Any]]]:
         candidates: list[tuple[str, str, float, float]] = []
         closed: list[dict[str, Any]] = []
         blocked: list[dict[str, Any]] = []
         rows = self._universe()
+        wanted = _symbol_filter(symbols)
+        if wanted is not None:
+            # A scoped cycle is a *scoped* question: it may not score, size or
+            # dispatch an instrument the caller did not name.
+            rows = [row for row in rows if row[1] in wanted]
         for silo, symbol in rows[: self.max_symbols]:
             if not self._market_open(silo, stamp):
                 closed.append({"silo": silo, "symbol": symbol, "reason": "MARKET_CLOSED"})
@@ -387,6 +433,14 @@ class MultiTrancheAutopilot:
         return rows
 
     def _market_open(self, silo: str, stamp: int) -> bool:
+        """True only when an attached calendar *positively* says the venue is open.
+
+        A calendar that raises, that has no session for this instant, or that
+        answers with ``None`` is a closed venue: sizing a tranche on a weekend
+        because the calendar could not be read is exactly how the 99%-abstention
+        rule gets inverted.  With **no calendar attached** there is nothing to
+        consult and the caller's registry is the whole universe.
+        """
         calendar = self.calendar
         if calendar is None:
             return True
@@ -399,19 +453,30 @@ class MultiTrancheAutopilot:
             except TypeError:
                 try:
                     return bool(probe(silo, stamp))
-                except Exception:  # pragma: no cover - defensive
-                    return True
-            except Exception:  # pragma: no cover - defence in depth
-                return True
+                except Exception:  # noqa: BLE001 - an unreadable calendar is closed
+                    return False
+            except Exception:  # noqa: BLE001 - defence in depth
+                return False
         # A calendar that exposes only ``session_for`` still answers honestly.
         session_for = getattr(calendar, "session_for", None)
         if callable(session_for):
             try:
                 session = session_for(silo, stamp)
-                return bool(getattr(session, "is_open", True))
-            except Exception:  # pragma: no cover - defensive
-                return True
-        return True
+            except Exception:  # noqa: BLE001 - an unknown silo fails closed
+                return False
+            if session is None:
+                return False
+            flag = getattr(session, "is_open", None)
+            if flag is not None:
+                return bool(flag)
+            contains = getattr(session, "contains", None)
+            if callable(contains):
+                try:
+                    return bool(contains(stamp))
+                except Exception:  # noqa: BLE001 - a broken session is closed
+                    return False
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # Stage 2: memory
@@ -480,12 +545,17 @@ class MultiTrancheAutopilot:
         if penalty is None:
             return 1.0, ""
         multiplier = float(penalty.get("sizing_multiplier", 1.0) or 1.0)
-        failure_modes = {
-            str(item).upper() for item in (penalty.get("matched_failure_modes") or ())
-        }
+        # ``matched_failure_modes`` is the graph's own vocabulary.  Fold a legacy
+        # spelling onto its current name for matching, but report the token the
+        # memory actually carries so the audit trail is not rewritten.
+        matched: dict[str, str] = {}
+        for item in penalty.get("matched_failure_modes") or ():
+            raw = str(item).upper()
+            matched.setdefault(LEGACY_FAILURE_MODE_ALIASES.get(raw, raw), raw)
         for mode in self.severe_failure_modes:
-            if mode in failure_modes:
-                return multiplier, f"MEMORY_BLOCKED:{mode}"
+            canonical = LEGACY_FAILURE_MODE_ALIASES.get(mode, mode)
+            if canonical in matched:
+                return multiplier, f"MEMORY_BLOCKED:{matched[canonical]}"
         if multiplier <= MEMORY_BLOCK_MULTIPLIER:
             return multiplier, "MEMORY_BLOCKED:LOW_CONFIDENCE"
         return max(0.0, min(1.0, multiplier)), ""
@@ -494,10 +564,47 @@ class MultiTrancheAutopilot:
     # Stage 3: sizing
     # ------------------------------------------------------------------
     def _score(self, silo: str, symbol: str) -> float:
-        """Deterministic, grounded ranking score in ``[-1, 1]``."""
+        """Deterministic, grounded ranking score in ``[-1, 1]``.
+
+        The score is the feature store's composite decision score (``[-100,
+        +100]``) rescaled by ``1/100`` whenever this instrument has a feature
+        profile, so sizing is driven by a *published* number an operator can
+        audit rather than by a hash of the ticker.  Only an instrument the store
+        has never profiled falls back to the deterministic hash, which keeps the
+        ordering stable for a symbol outside the modelled universe.
+        """
+        grounded = self._grounded_score(symbol)
+        if grounded is not None:
+            return grounded
         digest = hashlib.sha256(f"{silo}:{symbol}:autopilot".encode("utf-8")).digest()
         raw = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
         return round(raw * 2.0 - 1.0, 8)
+
+    @staticmethod
+    def _grounded_score(symbol: str) -> float | None:
+        """``get_decision_score`` in ``[-1, 1]``, or ``None`` when unprofiled.
+
+        ``core.market_features_store`` raises ``KeyError`` for an instrument it
+        has no specification for; that is the documented "no feature profile"
+        answer, and the only case in which the fallback is allowed.
+        """
+        try:
+            from core.market_features_store import get_decision_score
+        except Exception:  # noqa: BLE001 - a missing store is "no profile"
+            return None
+        try:
+            payload = get_decision_score(symbol)
+        except KeyError:
+            return None
+        if not isinstance(payload, Mapping):
+            return None
+        try:
+            score = float(payload.get("score"))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(score):
+            return None
+        return round(max(-1.0, min(1.0, score / 100.0)), 8)
 
     def _weight_for(
         self,

@@ -101,6 +101,117 @@ def _ns_to_datetime(stamp_ns: int | None) -> datetime:
     return datetime.fromtimestamp(micros / 1_000_000, tz=timezone.utc)
 
 
+def _iso_utc_to_ns(value: Any) -> int:
+    """Parse an ISO-8601 UTC timestamp to exact integer nanoseconds.
+
+    ``EpisodicEpisode`` stores ``ts_utc`` as an ISO-8601 string (the PG16 row
+    shape is ``BIGINT`` nanoseconds), so the mirror has to convert one to the
+    other.  Deriving the value from the ``timedelta`` -- not from
+    ``timestamp() * 1e9`` -- keeps it exact at nanosecond width, where a float
+    multiply loses the low digits.
+    """
+    token = str(value or "").strip()
+    if not token:
+        return 0
+    if token.endswith("Z"):
+        token = f"{token[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(token)
+    except ValueError:
+        return 0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    delta = parsed.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+
+
+def _coerce_utc_ns(value: Any, *, default: int = 0) -> int:
+    """Coerce an integer-nanosecond **or** ISO-8601 UTC token to exact int ns."""
+    if isinstance(value, bool):
+        return int(default)
+    if isinstance(value, (int, float)):
+        number = int(value)
+        return number if number > 0 else int(default)
+    token = str(value or "").strip()
+    if not token:
+        return int(default)
+    try:
+        number = int(token)
+    except ValueError:
+        parsed = _iso_utc_to_ns(token)
+        return parsed if parsed > 0 else int(default)
+    return number if number > 0 else int(default)
+
+
+def _context_tag_list(tags: Any) -> list[str]:
+    """Normalise ``context_tags`` to the canonical ``list[str]`` array shape.
+
+    ``EpisodicEpisode.to_dict()`` publishes a **mapping**
+    (``{"tags": [...], "silo": ..., "symbol": ..., "topic": ...}``) because that
+    is what an operator decision carries, while ``nios_episodic_memory`` has
+    ``CHECK (jsonb_typeof(context_tags) = 'array')`` and a GIN index over the
+    array.  The explicit ``tags`` list comes first, then the key tags, then the
+    remaining scalars -- deterministic, and de-duplicated.
+    """
+    ordered: list[str] = []
+
+    def _push(raw: Any) -> None:
+        if raw is None or isinstance(raw, bool):
+            return
+        if isinstance(raw, (Mapping, list, tuple, set, frozenset)):
+            return
+        token = str(raw).strip()
+        if token and token not in ordered:
+            ordered.append(token)
+
+    ordered_keys = ("tags", "silo", "symbol", "topic", "strategy_id", "mission_id", "regime")
+    if isinstance(tags, Mapping):
+        raw_tags = tags.get("tags")
+        if isinstance(raw_tags, (list, tuple)):
+            for tag in raw_tags:
+                _push(tag)
+        elif raw_tags is not None:
+            _push(raw_tags)
+        for key in ordered_keys[1:]:
+            if key in tags:
+                _push(tags[key])
+        for key, value in sorted(tags.items(), key=lambda item: str(item[0])):
+            if str(key) in ordered_keys:
+                continue
+            _push(value)
+        return ordered
+    if isinstance(tags, (list, tuple)):
+        for tag in tags:
+            _push(tag)
+    return ordered
+
+
+def _compiled_truths_object(raw: Any) -> dict[str, Any]:
+    """Normalise a checkpoint's ``compiled_truths`` to a JSON **object**.
+
+    ``MemoryCheckpoint.to_dict()`` publishes a list (the hash-stable canonical
+    order the seal commits to), while ``nios_memory_checkpoints`` carries
+    ``CHECK (jsonb_typeof(compiled_truths) = 'object')``.  The entity id is the
+    natural key -- every ``CompiledEntityTruth.to_dict()`` row carries
+    ``entity_id`` -- so a list becomes ``{entity_id: truth}`` without losing a
+    row.  A row with no entity id cannot be keyed and is dropped rather than
+    written under an invented key.
+    """
+    if isinstance(raw, Mapping):
+        return {str(key): value for key, value in raw.items() if str(key)}
+    if not isinstance(raw, (list, tuple)):
+        return {}
+    normalised: dict[str, Any] = {}
+    for row in raw:
+        if not isinstance(row, Mapping):
+            continue
+        entity_id = str(row.get("entity_id") or "").strip()
+        if not entity_id:
+            continue
+        normalised[entity_id] = dict(row)
+    return normalised
+
+
 # ---------------------------------------------------------------------------
 # Migration chain
 # ---------------------------------------------------------------------------
@@ -713,8 +824,17 @@ class Pg16Repository:
         memory = memory if isinstance(memory, Mapping) else {}
         timeline = [row for row in (memory.get("timeline") or ()) if isinstance(row, Mapping)]
         truths = [row for row in (memory.get("truths") or ()) if isinstance(row, Mapping)]
+        # ``EntityMemoryGraph.snapshot()`` publishes the sealed checkpoint under
+        # the **singular** key (a dict, or ``None`` before the first seal); a
+        # compacted document may carry the plural list.  Reading only one shape
+        # silently skipped every checkpoint the graph actually sealed.
+        raw_checkpoints = memory.get("checkpoints")
+        if raw_checkpoints is None:
+            raw_checkpoints = memory.get("checkpoint")
+        if isinstance(raw_checkpoints, Mapping):
+            raw_checkpoints = [raw_checkpoints]
         checkpoints = [
-            row for row in (memory.get("checkpoints") or ()) if isinstance(row, Mapping)
+            row for row in (raw_checkpoints or ()) if isinstance(row, Mapping)
         ]
         store = getattr(journal, "store", None)
         episodes: list[dict[str, Any]] = []
@@ -737,7 +857,7 @@ class Pg16Repository:
                         " ON CONFLICT (event_id) DO NOTHING",
                         (
                             str(row.get("event_id") or ""),
-                            int(row.get("ts_utc") or 0),
+                            _coerce_utc_ns(row.get("ts_utc")),
                             json.dumps([str(item) for item in (row.get("entity_ids") or ())]),
                             str(row.get("outcome_kind") or ""),
                             int(row.get("net_pnl_micros") or 0),
@@ -791,9 +911,15 @@ class Pg16Repository:
                         "  checkpoint_sha256 = EXCLUDED.checkpoint_sha256",
                         (
                             int(row.get("checkpoint_seq") or 0),
-                            _ns_to_datetime(row.get("cutoff_ts_utc")),
+                            _ns_to_datetime(_coerce_utc_ns(row.get("cutoff_ts_utc"))),
                             int(row.get("event_count_compacted") or 0),
-                            json.dumps(row.get("compiled_truths") or {}),
+                            # The column is a JSON object (CHECK-constrained) while
+                            # the checkpoint publishes a list: key it by entity id.
+                            json.dumps(
+                                _compiled_truths_object(row.get("compiled_truths")),
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            ),
                             str(row.get("checkpoint_sha256") or ""),
                         ),
                     )
@@ -807,11 +933,14 @@ class Pg16Repository:
                         " ON CONFLICT (episode_id) DO NOTHING",
                         (
                             str(row.get("episode_id") or ""),
-                            int(row.get("ts_utc") or 0),
+                            _coerce_utc_ns(row.get("ts_utc"))
+                            or _coerce_utc_ns(row.get("ts_ns")),
                             str(row.get("actor") or ""),
                             str(row.get("action_kind") or ""),
                             str(row.get("regime") or ""),
-                            json.dumps([str(tag) for tag in (row.get("context_tags") or ())]),
+                            # ``EpisodicEpisode.to_dict()`` emits a mapping; the
+                            # column is a CHECK-constrained JSON array.
+                            json.dumps(_context_tag_list(row.get("context_tags"))),
                             str(row.get("decision_summary") or ""),
                             str(row.get("payload_sha256") or ""),
                         ),

@@ -166,6 +166,15 @@ class WorkingMemoryBackend(Protocol):
     ) -> tuple[dict[str, Any], ...]:
         ...
 
+    def count_namespace(self, namespace: str, *, prefix: str | None = None) -> int:
+        """Row count of one namespace (optionally under a ``row_key`` prefix).
+
+        Optional in the port: :meth:`WorkingMemoryStore.counts` falls back to a
+        load-and-count when a backend does not implement it, so a minimal adapter
+        still satisfies the contract.
+        """
+        ...
+
     def upsert_namespace(
         self,
         namespace: str,
@@ -278,6 +287,22 @@ class InMemoryWorkingMemoryBackend:
                 if bucket.pop(str(key), None) is not None:
                     removed += 1
         return removed
+
+    def count_namespace(self, namespace: str, *, prefix: str | None = None) -> int:
+        """Row count of one namespace, with the literal prefix of ``read_namespace``.
+
+        The prefix is matched character-for-character (``str.startswith``), never
+        as a SQL ``LIKE`` pattern: an underscore is a literal underscore here, so
+        a silo named ``US_IBKR`` cannot be counted through a wildcard collision
+        with ``USxIBKR``.  Keeping the two methods on the same matcher is what
+        makes a ``COUNT`` and a ``SELECT`` agree byte-for-byte.
+        """
+        with self._lock:
+            rows = list((self._rows.get(str(namespace)) or {}).values())
+        if prefix is not None:
+            head = str(prefix)
+            rows = [row for row in rows if str(row.get("row_key", "")).startswith(head)]
+        return len(rows)
 
     def delete_namespace(self, namespace: str) -> int:
         with self._lock:
@@ -500,7 +525,9 @@ class WorkingMemoryStore:
         return row
 
     def _unknown_row(self, order_id: str) -> dict[str, Any] | None:
-        for row in self.backend.read_namespace(NS_UNKNOWN_ORDERS):
+        # Read one row, not the whole ladder: the row key *is* the order id, so
+        # the prefix is the tightest filter the backend can apply.
+        for row in self.backend.read_namespace(NS_UNKNOWN_ORDERS, prefix=str(order_id)):
             if str(row.get("order_id")) == str(order_id):
                 return dict(row)
         return None
@@ -729,7 +756,19 @@ class WorkingMemoryStore:
         token = str(silo).strip().upper() if silo else None
         key_symbol = str(symbol).strip().upper() if symbol else None
         frame = str(timeframe).strip() if timeframe else None
-        rows = [dict(row) for row in self.backend.read_namespace(NS_BARS)]
+        # The row key is ``SILO:SYMBOL:TIMEFRAME:<020d start>``, so every filter
+        # the caller gave has a prefix that selects exactly its rows.  Narrowing
+        # the read is the difference between touching one series and scanning
+        # the whole namespace on every lifecycle snapshot.
+        if token is not None and key_symbol is not None and frame is not None:
+            prefix: str | None = f"{token}:{key_symbol}:{frame}:"
+        elif token is not None and key_symbol is not None:
+            prefix = f"{token}:{key_symbol}:"
+        elif token is not None:
+            prefix = f"{token}:"
+        else:
+            prefix = None
+        rows = [dict(row) for row in self.backend.read_namespace(NS_BARS, prefix=prefix)]
         if token is not None:
             rows = [row for row in rows if str(row.get("silo")) == token]
         if key_symbol is not None:
@@ -881,6 +920,17 @@ class WorkingMemoryStore:
 
     def counts(self) -> dict[str, int]:
         """Row counts per namespace (cheap enough for a status surface)."""
+        counter = getattr(self.backend, "count_namespace", None)
+        if callable(counter):
+            # A backend that can count does not have to materialise every row:
+            # this surface is polled by the cockpit, so a 250-bar series must not
+            # be decoded once per status refresh.
+            return {
+                "unknown_orders": int(counter(NS_UNKNOWN_ORDERS)),
+                "bars": int(counter(NS_BARS)),
+                "instruments": int(counter(NS_BAR_SERIES)),
+                "chat_turns": int(counter(NS_CHAT)),
+            }
         counts = {
             "unknown_orders": len(self.backend.read_namespace(NS_UNKNOWN_ORDERS)),
             "bars": len(self.backend.read_namespace(NS_BARS)),

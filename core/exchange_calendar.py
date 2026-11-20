@@ -60,6 +60,11 @@ _HALF_DAY_CLOSE: Mapping[str, int] = {
     "INDIA_ZERODHA_DHAN": 15 * 60 + 30,
 }
 
+#: The holiday tables above are explicit data for these years only.  A date
+#: outside that window must fail *closed* rather than be assumed open.
+HOLIDAY_YEAR_MIN: int = 2025
+HOLIDAY_YEAR_MAX: int = 2027
+
 
 @dataclass(slots=True, frozen=True)
 class VenueSession:
@@ -197,6 +202,14 @@ def _equity_session(silo: str, at_utc_ns: int) -> VenueSession | None:
         us_eastern_offset_hours(at_utc_ns) * 60 if silo == "US_IBKR" else 330
     )
     local = _local_date(at_utc_ns, offset_minutes)
+    # Equities do not trade on Saturday or Sunday.  Without this the session
+    # window is built for the weekend date and ``contains()`` can return True.
+    if local.weekday() >= 5:
+        return None
+    # The holiday tables are explicit only for HOLIDAY_YEAR_MIN..MAX; an
+    # unsupported year fails closed (documented in the module header).
+    if local.year < HOLIDAY_YEAR_MIN or local.year > HOLIDAY_YEAR_MAX:
+        return None
     key = local.isoformat()
     if key in VENUE_HOLIDAYS.get(silo, frozenset()):
         return None

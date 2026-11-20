@@ -1451,10 +1451,35 @@ class EntityMemoryGraph:
             }
 
     def _invalidate_entities(self, arms: Iterable[str]) -> None:
-        """Invalidate exactly the entities the caller names."""
+        """Invalidate every projection that canonicalizes to a named arm.
 
-        for arm in arms:
-            key = str(arm)
+        The timeline stores the operator's spelling (``symbol:BTC/USDT``) while a
+        compiled truth is keyed by the *representative* folding of that spelling
+        (``symbol:BTC-USDT``), and the retrieval cache is keyed by the truth's
+        ``entity_id``.  Popping only the raw arm therefore left the representative
+        serving a pre-event BM25/vector projection: the exit was recorded, the
+        cached score did not move.  Both the arm and every key that shares its
+        alias are invalidated here, so no spelling survives a stale cache.
+        """
+
+        keys = [str(arm) for arm in arms]
+        if not keys:
+            return
+        aliases = {canonical_entity_alias(key) for key in keys}
+        doomed: set[str] = set(keys)
+        # One pass over the live keys: ``_arm_revision`` is what the query path
+        # reads to decide a cached projection is stale, and the cache itself may
+        # hold an entry for an alias-equivalent representative.
+        for candidate in (
+            set(self._retrieval_cache)
+            | set(self._arm_revision)
+            | set(self._truths)
+        ):
+            if candidate in doomed:
+                continue
+            if canonical_entity_alias(candidate) in aliases:
+                doomed.add(candidate)
+        for key in doomed:
             self._retrieval_cache.pop(key, None)
             self._arm_revision[key] = self._arm_revision.get(key, 0) + 1
 

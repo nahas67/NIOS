@@ -855,12 +855,26 @@ class SovereignPreTradeFirewall:
                 )
 
         # A2 -- correlated-tranche heat and effective independent bets.
+        #
+        # The gate may answer with a frozen ``IndependenceVerdict`` dataclass
+        # (the shipped :class:`TrancheIndependenceGate`) or with a plain
+        # mapping (an injected/test double).  Reading it with ``.get()`` alone
+        # crashed with ``AttributeError`` on the dataclass, which turned an
+        # enabled risk gate into an unhandled 500 on the order path.  Read both
+        # shapes, and fail open only when the verdict truly carries no answer.
         if self.independence_gate is not None and self._tranche_exposures:
             verdict = self.independence_gate.evaluate(self._tranche_exposures)
-            if not verdict.get("allowed", True):
+            allowed = getattr(verdict, "allowed", None)
+            reason = getattr(verdict, "reason", None)
+            if isinstance(verdict, Mapping):
+                allowed = verdict.get("allowed", allowed)
+                reason = verdict.get("reason", reason)
+            if allowed is None:
+                allowed = True
+            if not allowed:
                 return (
                     FirewallStage.TRANCHES,
-                    f"CORRELATED_TRANCHE_HEAT_EXCEEDED: {verdict.get('reason', '')}",
+                    f"CORRELATED_TRANCHE_HEAT_EXCEEDED: {reason or ''}",
                 )
 
         # D2 -- a short sale needs a confirmed borrow and its locate fee.
@@ -1624,6 +1638,21 @@ class DrawdownCircuitBreaker:
     def max_drawdown_bps(self) -> float:
         return self._max_drawdown_bps
 
+    @max_drawdown_bps.setter
+    def max_drawdown_bps(self, value: float) -> None:
+        """Live risk knob (``sec_016``): the limit is configuration, not a constant.
+
+        A runtime settings change from the operator cockpit must reach the
+        already-constructed breaker, otherwise ``POST /api/v2/settings`` would
+        only move a number in the journal while the execution gate kept the
+        value it was built with.
+        """
+        candidate = float(value)
+        if not math.isfinite(candidate) or candidate <= 0.0:
+            raise ValueError("max_drawdown_bps must be a finite positive number")
+        with self._lock:
+            self._max_drawdown_bps = candidate
+
     def drawdown_bps(self, silo: str) -> float:
         """Current drawdown of ``silo`` from its own peak equity watermark."""
         key = _silo_key(silo)
@@ -1761,14 +1790,6 @@ class DrawdownCircuitBreaker:
         }
 
 
-def _silo_key(silo: str) -> str:
-    """Normalise a silo identifier for the drawdown watermark maps."""
-    key = str(silo or "").strip().upper()
-    if not key:
-        raise ValueError("INVALID_SILO")
-    return key
-
-
 class SmartOMS:
     """Maker-peg + TWAP/Iceberg execution with outbox-backed cancellation.
 
@@ -1894,8 +1915,14 @@ class SmartOMS:
         self._enforce_circuit_band(spec, effective_price)
         self._enforce_margin(proposal, spec, check)
         self._enforce_drawdown(proposal)
-        if check.price_changed:
-            object.__setattr__(proposal, "limit_price", float(check.adjusted_price))
+        # ``F6``: ``UnsignedProposal`` is a frozen input commitment.  Snapping
+        # the tick grid must never be written back through ``object.__setattr__``
+        # -- ``SovereignPreTradeFirewall.evaluate`` hashes the proposal before
+        # the gates and refuses to sign if that digest moved, so a mutation here
+        # turned every off-tick order into ``INPUT_MUTATED_BEFORE_SIGNING``.
+        # The snapped price travels in ``InstrumentCheck.adjusted_price`` and
+        # every caller that wants it (the paper gateway, the reservation) reads
+        # it from there.
         return check
 
     def _enforce_circuit_band(self, spec: Any, price: float) -> None:
@@ -1940,6 +1967,20 @@ class SmartOMS:
             raise ValueError("DRAWDOWN_CIRCUIT_BREAKER_TRIPPED")
 
     # -- submission -------------------------------------------------------
+    def _accept_lifecycle(self, order_id: str, *, reason: str) -> None:
+        """Advance a freshly tracked order ``NEW -> PENDING_NEW -> ACCEPTED``.
+
+        Every terminal edge in ``ORDER_TRANSITIONS`` that matters to execution
+        (``FILLED``, ``PENDING_CANCEL``) hangs off ``ACCEPTED``.  Each hop is
+        guarded because a caller may already have moved the order on (a venue
+        ack can race the post), and an idempotent accept is not an error.
+        """
+        for state in (OrderState.PENDING_NEW, OrderState.ACCEPTED):
+            try:
+                self.lifecycle.transition(order_id, state, reason=reason)
+            except (KeyError, OrderLifecycleViolation):  # pragma: no cover - defensive
+                continue
+
     def submit_maker_peg(
         self,
         proposal: UnsignedProposal,
@@ -1964,6 +2005,11 @@ class SmartOMS:
             )
             self._chasers[chaser.order_id] = chaser
             self.lifecycle.track(chaser.order_id, float(chaser.qty))
+            # ``E4``: a tracked order starts at ``NEW``, and ``NEW`` has no edge
+            # to ``FILLED`` or ``CANCELED``.  Accept the peg here so the FSM can
+            # actually terminate: without this the order was stranded at ``NEW``
+            # and ``on_fill``/``cancel`` silently failed every transition.
+            self._accept_lifecycle(chaser.order_id, reason="maker peg posted")
             self.publish_execution(
                 ExecutionEvent(
                     event_type="MAKER_PEG_POSTED",
@@ -2303,13 +2349,37 @@ class SmartOMS:
 
     # -- V1.9 (B5/B6/E4): freeze slicing and hedge-leg exit ordering -------
     def _instrument_spec(self, symbol: str) -> Any:
+        """Resolve a bare ``symbol`` through the registry's 1-argument surface.
+
+        ``freeze_slices`` only ever names a symbol (there is no silo in the
+        signature), so the registry's ``(silo, symbol)`` ``get`` can never
+        answer.  ``resolve``/``find`` are the single-symbol lookups, and the
+        two-argument ``get`` is kept as a last resort for stubs that only
+        implement it.  An unknown symbol returns ``None`` -- never raises --
+        because ``freeze_slices`` documents an unsliced fallback for it.
+        """
         registry = self.instruments
-        for name in ("get", "by_symbol", "lookup", "spec"):
+        token = str(symbol or "").strip().upper()
+        if not token:
+            return None
+        for name in ("resolve", "find"):
             getter = getattr(registry, name, None)
-            if callable(getter):
+            if not callable(getter):
+                continue
+            try:
+                spec = getter(token)
+            except Exception:  # noqa: BLE001 - an unresolved symbol is not fatal
+                spec = None
+            if spec is not None:
+                return spec
+        getter = getattr(registry, "get", None)
+        if callable(getter):
+            # A registry that only exposes the two-argument lookup: an empty
+            # silo token still hits the unique cross-silo symbol fallback.
+            for silo in ("", None):
                 try:
-                    spec = getter(str(symbol))
-                except Exception:
+                    spec = getter(silo, token)
+                except Exception:  # noqa: BLE001 - KeyError / TypeError / stub
                     continue
                 if spec is not None:
                     return spec
@@ -2365,11 +2435,9 @@ class SmartOMS:
                 qty=float(child_qty),
             )
             reservation = self.outbox.reserve(child, now_ns=stamp, cost_floor=cost_floor)
+            # ``submit_maker_peg`` tracks and accepts the child; re-tracking it
+            # here would be a no-op but the PENDING_NEW edge would be illegal.
             chaser = self.submit_maker_peg(child, reservation, book, now_ns=stamp)
-            self.lifecycle.track(chaser.order_id, float(chaser.qty))
-            self.lifecycle.transition(
-                chaser.order_id, OrderState.PENDING_NEW, reason="child slice submitted"
-            )
             children.append(
                 {
                     "child_id": chaser.order_id,
@@ -2462,9 +2530,16 @@ class SmartOMS:
 
     def reset_to_clean_slate(self) -> dict[str, Any]:
         """Cancel every working peg, forget all order history (V1.1) and re-arm
-        the drawdown breaker so a factory reset cannot re-trip immediately."""
+        the drawdown breaker so a factory reset cannot re-trip immediately.
+
+        The ``E4`` lifecycle tracker is cleared too: a reset that left every
+        prior order sitting at ``ACCEPTED`` in memory would keep reporting
+        working orders the chaser map no longer holds, and the next workspace
+        would inherit the previous one's order ids.
+        """
         cleared = len(self._chasers)
         events = len(self._events)
+        lifecycles = self.lifecycle.clear()
         self._chasers.clear()
         self._events.clear()
         self._cards.clear()
@@ -2474,6 +2549,7 @@ class SmartOMS:
         return {
             "orders_cleared": cleared,
             "events_cleared": events,
+            "lifecycles_cleared": lifecycles,
             "drawdown": drawdown,
         }
 
@@ -2681,6 +2757,18 @@ class OrderLifecycleTracker:
     def lifecycle(self, order_id: str) -> OrderLifecycle | None:
         with self._lock:
             return self._orders.get(str(order_id))
+
+    def clear(self) -> int:
+        """Forget every tracked order; return how many were dropped.
+
+        The workspace factory reset (``SmartOMS.reset_to_clean_slate``) must
+        drop the FSM registry with the chaser map: an order left at
+        ``ACCEPTED`` after a reset is a phantom working order.
+        """
+        with self._lock:
+            dropped = len(self._orders)
+            self._orders.clear()
+            return dropped
 
     def transition(
         self, order_id: str, state: OrderState | str, *, reason: str = ""
