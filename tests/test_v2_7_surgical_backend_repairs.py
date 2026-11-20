@@ -705,3 +705,128 @@ def test_live_transport_carries_bearer_key_and_hy4_flash_free(monkeypatch, tmp_p
     # provider and the dispatchable model is pinned.
     assert completion is not None
     assert key not in repr(completion)
+
+# ---------------------------------------------------------------------------
+# PART 2.4 -- freeze slicing and the order lifecycle FSM
+# ---------------------------------------------------------------------------
+
+
+def test_smartoms_slices_an_nse_order_above_the_freeze_quantity(runtime):
+    """``freeze_slices`` resolves the contract through the registry."""
+    from core.instrument_registry import instrument_registry
+
+    oms = runtime.control.oms
+    candidate = None
+    for symbol in instrument_registry.symbols("INDIA_ZERODHA_DHAN"):
+        spec = instrument_registry.resolve(symbol)
+        if spec is not None and float(spec.freeze_quantity or 0) > 0:
+            candidate = spec
+            break
+    assert candidate is not None, "no INDIA contract publishes a freeze quantity"
+
+    frozen = float(candidate.freeze_quantity)
+    lot = float(candidate.lot_size or 1.0)
+    qty = frozen + lot * 2
+    slices = oms.freeze_slices(candidate.symbol, qty)
+    assert len(slices) >= 2, slices
+    assert sum(slices) == pytest.approx(qty)
+    assert all(part <= frozen for part in slices)
+
+
+def test_smartoms_lifecycle_reaches_filled_and_canceled(runtime):
+    """The FSM must arrive at ``ACCEPTED`` or fills and cancels are lost."""
+    from ring0_vault.kernel.firewalls_and_oms import OrderState
+
+    oms = runtime.control.oms
+    lifecycle = oms.lifecycle
+    lifecycle.track("ORDER-V27", 1.0)
+    lifecycle.transition("ORDER-V27", OrderState.PENDING_NEW)
+    lifecycle.transition("ORDER-V27", OrderState.ACCEPTED)
+    assert lifecycle.lifecycle("ORDER-V27").state is OrderState.ACCEPTED
+
+    lifecycle.transition("ORDER-V27", OrderState.PENDING_CANCEL)
+    final = lifecycle.transition("ORDER-V27", OrderState.CANCELED)
+    assert final is OrderState.CANCELED
+
+    oms.reset_to_clean_slate()
+    # The tracker is cleared in place, so every holder observes an empty FSM.
+    assert oms.lifecycle is lifecycle
+    assert lifecycle.clear() == 0
+
+
+# ---------------------------------------------------------------------------
+# PART 2.5 -- clean-slate conformal rebinding
+# ---------------------------------------------------------------------------
+
+
+def test_clean_slate_rebinds_the_conformal_mirror(runtime):
+    """The gate and firewall must see zero fills, so ``Q_0.98`` is ``+inf``."""
+    import math
+
+    orchestrator = runtime
+    orchestrator.reset_to_clean_slate()
+    strategy_id = str(orchestrator.strategy_id)
+    assert orchestrator.gate.mirror is orchestrator.mirror
+    assert orchestrator.control.mirror is orchestrator.mirror
+    assert math.isinf(float(orchestrator.gate.mirror.q98_bps(strategy_id)))
+
+
+# ---------------------------------------------------------------------------
+# PART 4.4 -- the trade window and the reconnect path
+# ---------------------------------------------------------------------------
+
+
+def test_trade_window_sums_stay_exact_past_maxlen():
+    """An implicit ``maxlen`` eviction must unwind the oldest contribution."""
+    from ring1_spinal.ws_multiplexer import _TradeWindow
+
+    window = _TradeWindow()
+    for index in range(8_300):
+        window.add_trade(
+            1_760_000_000_000_000_000 + index,
+            100.0 + (index % 3),
+            1.0,
+            1.0 if index % 2 == 0 else -1.0,
+            1_760_000_000_000_000_000 + index - 5_000_000_000,
+        )
+    assert len(window.stamps) == 8_192
+    assert window.qty_sum == pytest.approx(float(len(window.stamps)))
+    assert window.buy_sum + window.sell_sum == pytest.approx(window.qty_sum)
+    assert window.return_count <= len(window.stamps)
+
+
+# ---------------------------------------------------------------------------
+# PART 4.3 / 4.7 -- shared wiring and honest persistence telemetry
+# ---------------------------------------------------------------------------
+
+def test_gateway_shares_one_quota_engine_and_a_real_calendar(runtime):
+    """The saga and the lifecycle worker must not own rival quota engines."""
+    control = runtime.control
+    calendar = control._exchange_calendar_v21()
+    assert calendar is not None
+    assert callable(calendar.session_for)
+    assert callable(calendar.is_open)
+
+    engine = control.quota_engine
+    assert control.profit_split_saga.quota_engine is engine
+    assert control.lifecycle_worker.quota_engine is engine
+
+
+def test_journal_snapshot_surfaces_persistence_failures(runtime):
+    """A swallowed journal write is visible, not invisible."""
+    snapshot = runtime.control.journal_snapshot()
+    assert "persist_errors" in snapshot
+    assert "last_persist_error" in snapshot
+    assert int(snapshot["persist_errors"]) >= 0
+
+
+def test_connector_listen_key_keepalive_is_deterministic_offline():
+    """Offline replay answers a keepalive ack without any socket."""
+    from ring0_vault.silos.connector_runtime import ConnectorRuntime
+
+    runtime = ConnectorRuntime()
+    assert runtime.connector_mode == "OFFLINE_REPLAY"
+    ack = runtime.listen_key_keepalive(now_ns=1_760_000_000_000_000_000)
+    assert ack["ok"] is True
+    assert ack["mode"] == "OFFLINE_REPLAY"
+    assert ack["now_ns"] == 1_760_000_000_000_000_000
