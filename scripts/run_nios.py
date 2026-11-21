@@ -138,6 +138,8 @@ STATE_ARTEFACT_NAMES = frozenset(
         "nios_workstation_journal.json",
         "ibor.sqlite3",
         "ring0_ledger.sqlite3",
+        # V2.8 Pass 1: the durable IBOR journal a live boot rehydrates from.
+        "ibor_ledger.sqlite3",
         "feature_lake.duckdb",
         "quarantine.duckdb",
     }
@@ -273,6 +275,7 @@ def build_runtime(
     *,
     key_vault_root: str | Path | None = None,
     clean_slate: bool = False,
+    ledger_path: str | Path | None = None,
 ):
     """Boot the complete 4-ring runtime (or a caller-provided workspace).
 
@@ -281,6 +284,11 @@ def build_runtime(
     OFF until the operator funds capital and presses PLAY.  Tests and the
     ``--smoke-test`` pre-flight keep the historical demo-seeded runtime
     (``clean_slate=False``) so all 278 pre-existing assertions stay valid.
+
+    V2.8 Pass 1: a server boot passes a durable ``ledger_path`` (the caller's
+    ``ibor_ledger.sqlite3``) so vaults, transfers, outbox holds and positions
+    survive a restart.  ``seed_demo`` is forced ``False`` whenever that path is
+    supplied, so a live workspace can never be handed phantom demo capital.
 
     A minted (``workspace is None``) scratch directory is registered with
     :mod:`core.temp_cleanup`, so a caller that never deletes it -- or a process
@@ -293,6 +301,9 @@ def build_runtime(
         if workspace is not None
         else _temp_cleanup().mint_temp_dir("nios-runtime-")
     )
+    durable = Path(ledger_path) if ledger_path is not None else None
+    if durable is not None:
+        durable.parent.mkdir(parents=True, exist_ok=True)
     return NIOSCoreOrchestrator(
         workspace=resolved,
         key_vault_root=key_vault_root,
@@ -300,6 +311,8 @@ def build_runtime(
         funding_micros=5_000_000_000_000,
         daily_loss_stop_micros=5_000_000_000,
         clean_slate=clean_slate,
+        ledger_path=durable,
+        seed_demo=False if durable is not None else None,
     )
 
 
@@ -1080,7 +1093,22 @@ def run_server(
     )
     sys.stdout.flush()
 
-    runtime = build_runtime(workspace, clean_slate=wipe)
+    # V2.8 Pass 1: the durable IBOR journal.  Every boot reads and writes the
+    # same file inside the data dir, so deposited vault balances, posted
+    # transfers, outbox holds and open positions survive a restart.  An explicit
+    # ``--clean-slate`` (or a genuinely fresh workspace) deletes the journal,
+    # its WAL and its SHM sidecar before the runtime is built.
+    ledger_file = durable_state_dir() / "ibor_ledger.sqlite3"
+    if wipe:
+        for suffix in ("", "-wal", "-shm"):
+            stale = Path(f"{ledger_file}{suffix}")
+            try:
+                if stale.exists():
+                    stale.unlink()
+            except OSError:  # pragma: no cover - a locked journal is retried by SQLite
+                pass
+
+    runtime = build_runtime(workspace, clean_slate=wipe, ledger_path=ledger_file)
 
     try:
         app = fastapi_app(runtime)

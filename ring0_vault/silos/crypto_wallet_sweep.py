@@ -332,6 +332,23 @@ class LiquidityAvailabilitySchedule:
             if entry["silo"] == str(silo) and int(entry["available_at_utc"]) > stamp
         )
 
+    def cancel(self, source: str) -> int:
+        """Drop every entry created by ``source``; return the micros withdrawn.
+
+        A reversed sweep never becomes spendable, so the schedule it created has
+        to disappear rather than merely age out.
+        """
+        token = str(source)
+        kept: list[dict[str, Any]] = []
+        removed = 0
+        for entry in self._entries:
+            if str(entry.get("source", "")) == token:
+                removed += int(entry["amount_micros"])
+            else:
+                kept.append(entry)
+        self._entries = kept
+        return int(removed)
+
     def entries(self) -> tuple[dict[str, Any], ...]:
         return tuple(dict(entry) for entry in self._entries)
 
@@ -418,6 +435,7 @@ class CryptoWalletSweeper:
             raise ValueError("settlement_delay_ns must be non-negative")
         self.liquidity = LiquidityAvailabilitySchedule()
         self._receipts: list[SweepReceipt] = []
+        self._reversals: dict[str, dict[str, Any]] = {}
 
     # -- planning ---------------------------------------------------------
     @staticmethod
@@ -590,6 +608,148 @@ class CryptoWalletSweeper:
             "settlement_delay_ns": self.settlement_delay_ns,
             "outbox": outbox_snapshot,
         }
+
+    # -- reversal ---------------------------------------------------------
+    def reverse_sweep(
+        self,
+        *,
+        sweep_id: str,
+        transfer_id: int | str | None = None,
+        reason: str = "COMPENSATION",
+        now_ns: int | None = None,
+    ) -> dict[str, Any]:
+        """Post the venue-confirmed inverse of a ``COMMITTED`` sweep.
+
+        Ring 0 may reverse a *ledger* leg unilaterally, but a sweep is custody
+        that has moved out of ``SPOT`` into ``UMFUTURE_MAIN``; bringing it back
+        is itself a custody move.  The inverse is therefore only reported as
+        executed once the venue confirms it **and** the inverse two-phase
+        transfer posts.  A caller that gets ``executed=False`` must not claim
+        the saga is compensated.
+        """
+        token = str(sweep_id or "")
+        stamp = int(now_ns if now_ns is not None else time.time_ns())
+        previous = self._reversals.get(token)
+        if previous is not None:
+            return dict(previous, executed=True, confirmed=True, idempotent_replay=True)
+
+        receipt: SweepReceipt | None = None
+        for row in self._receipts:
+            if row.intent is not None and str(row.intent.sweep_id) == token:
+                receipt = row
+                break
+        if receipt is None or receipt.intent is None:
+            return {"executed": False, "reason": "SWEEP_NOT_FOUND", "sweep_id": token}
+
+        supplied = str(transfer_id).strip() if transfer_id is not None else ""
+        if supplied and supplied not in {"0", "None"}:
+            try:
+                matches = int(supplied) == int(receipt.transfer_id)
+            except (TypeError, ValueError):
+                matches = False
+            if not matches:
+                return {
+                    "executed": False,
+                    "reason": "SWEEP_TRANSFER_MISMATCH",
+                    "sweep_id": token,
+                }
+
+        if str(receipt.state) != "COMMITTED":
+            return {
+                "executed": False,
+                "reason": f"SWEEP_NOT_COMMITTED:{receipt.state}",
+                "sweep_id": token,
+            }
+
+        forward = receipt.intent
+        if _latch_is_halted(self.kill_latch):
+            return {"executed": False, "reason": "KILL_LATCH_HOT", "sweep_id": token}
+        if _silo_frozen(self.firewall, forward.silo):
+            return {"executed": False, "reason": "SILO_FROZEN", "sweep_id": token}
+
+        inverse = WalletSweepIntent(
+            sweep_id=f"{token}:REVERSAL",
+            silo=forward.silo,
+            from_wallet=forward.to_wallet,
+            to_wallet=forward.from_wallet,
+            amount_micros=int(forward.amount_micros),
+            created_at_ns=stamp,
+            mission_id=forward.mission_id,
+            tranche_id=forward.tranche_id,
+        )
+
+        try:
+            if self.transport is not None:
+                ack: dict[str, Any] = dict(self.transport(inverse))
+            else:
+                ack = self._offline_ack(inverse, 0)
+        except Exception as exc:  # noqa: BLE001 - a venue error is reported, never raised
+            return {
+                "executed": False,
+                "reason": f"VENUE_ERROR:{type(exc).__name__}",
+                "sweep_id": token,
+            }
+        if not bool(ack.get("success", False)):
+            return {
+                "executed": False,
+                "reason": "VENUE_REJECTED",
+                "sweep_id": token,
+                "venue_ack": ack,
+            }
+
+        try:
+            pending = self.ledger.create_pending(
+                forward.silo,
+                debit=str(VaultName.RESERVE_YIELD),
+                credit=CASH_ACCOUNT,
+                amount_micros=int(forward.amount_micros),
+                code=int(TransferCode.PROFIT_RATCHET),
+                now_ns=stamp,
+            )
+        except (OverdraftError, LedgerError) as exc:
+            return {
+                "executed": False,
+                "reason": f"LEDGER_REVERSAL_FAILED:{exc}"[:300],
+                "sweep_id": token,
+            }
+        reversal_id = int(pending.transfer_id)
+        try:
+            self.ledger.post_pending(reversal_id, now_ns=stamp)
+        except (OverdraftError, LedgerError) as exc:
+            self._safe_void(reversal_id, stamp)
+            return {
+                "executed": False,
+                "reason": f"LEDGER_REVERSAL_FAILED:{exc}"[:300],
+                "sweep_id": token,
+            }
+
+        self.liquidity.cancel(token)
+        signature, sign_reason = self._sign_intent(inverse)
+        self._receipts.append(
+            SweepReceipt(
+                accepted=True,
+                state="REVERSED",
+                reason=str(reason or "COMPENSATION")
+                + (f":{sign_reason}" if sign_reason else ""),
+                intent=inverse,
+                venue_ack=ack,
+                transfer_id=reversal_id,
+                liquidity_available_at_utc=stamp,
+                signature=signature,
+            )
+        )
+        result: dict[str, Any] = {
+            "executed": True,
+            "confirmed": True,
+            "sweep_id": token,
+            "transfer_id": int(receipt.transfer_id),
+            "reversal_transfer_id": reversal_id,
+            "amount_micros": int(forward.amount_micros),
+            "reason": str(reason or "COMPENSATION"),
+            "idempotent_replay": False,
+        }
+        self._reversals[token] = dict(result)
+        return result
 
     # -- internals --------------------------------------------------------
     def _offline_ack(

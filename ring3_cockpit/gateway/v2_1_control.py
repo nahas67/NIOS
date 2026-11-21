@@ -781,9 +781,15 @@ class V21ControlPlaneMixin:
                     connector_mode=mode,
                     allow_network=allow_network,
                     sweeper=sweeper,
+                    kill_latch=getattr(self, "kill_latch", None),
+                    guard=getattr(self, "guard", None),
                 )
             except Exception:  # pragma: no cover - a live flag without transport
-                runtime = ConnectorRuntime(connector_mode="OFFLINE_REPLAY")
+                runtime = ConnectorRuntime(
+                    connector_mode="OFFLINE_REPLAY",
+                    kill_latch=getattr(self, "kill_latch", None),
+                    guard=getattr(self, "guard", None),
+                )
             self._connector_runtime = runtime
         return runtime
 
@@ -1883,6 +1889,12 @@ class V21ControlPlaneMixin:
             record = self.profit_split_saga.compensate(saga_id, reason=request.reason)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"UNKNOWN_SAGA:{saga_id}") from None
+        except ValueError as exc:
+            # V2.8 Pass 1: a saga whose venue sweep outcome is unknown cannot be
+            # compensated; that is a state conflict (409), not a bad request.
+            detail = str(exc)
+            status = 409 if detail.startswith("SWEEP_VERIFICATION_PENDING") else 422
+            raise HTTPException(status_code=status, detail=detail) from None
         return self._envelope({"page": "trades.compensate", "saga": record})
 
     # ------------------------------------------------------------------

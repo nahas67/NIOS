@@ -41,6 +41,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field, replace
+from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -225,23 +226,49 @@ class TransferCode(IntEnum):
 def to_micros(value: Any) -> int:
     """Quantise a unit amount into integer micro-units, bounded by ``u128``.
 
-    This is the *only* place a float becomes money.  ``math.floor`` rounding is
-    deliberate: never round a debit up, because that would create a micro-unit
-    of value that the silo does not own.
+    This is the *only* place a float becomes money.  The conversion is exact
+    ``decimal.Decimal`` arithmetic with ``ROUND_FLOOR`` and **no** epsilon:
 
-    ``bool`` is rejected explicitly: it is a subclass of ``int``, so
-    ``to_micros(True)`` would otherwise silently mint one whole unit of money
-    for a flag that was never an amount.
+    * ``bool`` is rejected explicitly (it is an ``int`` subclass, so
+      ``to_micros(True)`` would otherwise mint a whole unit of money);
+    * ``int`` is scaled by ``MICROS_PER_UNIT`` with no rounding at all;
+    * ``Decimal`` never passes through ``float`` -- ``Decimal("9007199254740993")``
+      keeps its 53rd bit that an IEEE-754 double would silently drop;
+    * ``str`` is parsed with ``Decimal`` so a caller can express an exact amount;
+    * ``float`` is converted through ``Decimal(str(value))``, which is the
+      shortest round-trip representation, then floored.
+
+    Flooring (never rounding up) is deliberate: a debit must never create a
+    micro-unit of value the silo does not own.  The pre-Pass-1 implementation
+    added a ``1e-9`` epsilon before ``floor``, which *minted* a micro-unit for
+    sub-micro amounts (``9.99999999e-07`` became ``1``); that epsilon is gone.
     """
     if isinstance(value, bool):
         raise LedgerError("amount must not be bool")
     if isinstance(value, int):
         micros = value * MICROS_PER_UNIT
     else:
-        number = float(value)
-        if not math.isfinite(number):
+        if isinstance(value, Decimal):
+            number = value
+        elif isinstance(value, str):
+            try:
+                number = Decimal(value.strip())
+            except (InvalidOperation, ValueError) as exc:
+                raise LedgerError(f"amount {value!r} is not a decimal number") from exc
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise LedgerError(f"amount must be finite, got {value!r}")
+            number = Decimal(str(value))
+        else:
+            try:
+                number = Decimal(str(value))
+            except (InvalidOperation, ValueError) as exc:
+                raise LedgerError(f"amount {value!r} is not convertible") from exc
+        if not number.is_finite():
             raise LedgerError(f"amount must be finite, got {value!r}")
-        micros = int(math.floor(number * MICROS_PER_UNIT + 1e-9))
+        if number < 0:
+            raise LedgerError(f"amount must be non-negative, got {value!r}")
+        micros = int((number * MICROS_PER_UNIT).to_integral_value(rounding=ROUND_FLOOR))
     if micros < 0:
         raise LedgerError(f"amount must be non-negative, got {value!r}")
     if micros > MONEY_MAX:
@@ -655,6 +682,17 @@ _SCHEMA: tuple[str, ...] = (
         registered_ns  INTEGER NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS ledger_positions (
+        silo            TEXT NOT NULL,
+        symbol          TEXT NOT NULL,
+        qty_micros      TEXT NOT NULL,
+        price_micros    TEXT NOT NULL,
+        notional_micros TEXT NOT NULL,
+        updated_ns      INTEGER NOT NULL,
+        PRIMARY KEY (silo, symbol)
+    )
+    """,
 )
 
 
@@ -1039,6 +1077,115 @@ class LedgerStore:
                 self._conn.execute("ROLLBACK")
                 raise
 
+    def settle_partial_outbox(
+        self,
+        *,
+        original: "Transfer",
+        settled: "Transfer | None",
+        key: str,
+        updated_ns: int,
+        broker_order_id: str = "",
+        detail: str = "",
+    ) -> None:
+        """Atomically void a full reservation and post only the filled amount.
+
+        A partial fill used to be impossible to represent: ``commit`` posted the
+        *whole* reserved lock, so an unfilled remainder stayed debited until a
+        human repaired it.  This method writes the whole resolution in one
+        ``BEGIN IMMEDIATE`` transaction:
+
+        1. the original reservation transfer's ``VOIDED`` phase row (releasing
+           the entire lock);
+        2. the settled transfer's ``PENDING`` row;
+        3. the settled transfer's ``POSTED`` row (only ``filled_lock``);
+        4. the ``financial_outbox`` state transition.
+
+        Replay therefore releases ``total_lock`` and re-posts exactly
+        ``filled_lock``: ``sum(debits) == sum(credits)`` still holds to the
+        micro, and the unfilled remainder is back in ``vault.available``.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO ibor_double_entry_ledger
+                        (transfer_id, silo, debit_account, credit_account,
+                         amount_micros, code, phase, pending_id, created_ns, posted_ns)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        str(original.transfer_id),
+                        original.silo,
+                        original.debit_account,
+                        original.credit_account,
+                        str(original.amount_micros),
+                        int(original.code),
+                        str(TransferPhase.VOIDED),
+                        None,
+                        int(original.created_ns),
+                        int(updated_ns),
+                    ),
+                )
+                if settled is not None:
+                    for phase in (TransferPhase.PENDING, TransferPhase.POSTED):
+                        self._conn.execute(
+                            """
+                            INSERT INTO ibor_double_entry_ledger
+                                (transfer_id, silo, debit_account, credit_account,
+                                 amount_micros, code, phase, pending_id, created_ns,
+                                 posted_ns)
+                            VALUES (?,?,?,?,?,?,?,?,?,?)
+                            """,
+                            (
+                                str(settled.transfer_id),
+                                settled.silo,
+                                settled.debit_account,
+                                settled.credit_account,
+                                str(settled.amount_micros),
+                                int(settled.code),
+                                str(phase),
+                                None,
+                                int(settled.created_ns),
+                                None if phase is TransferPhase.PENDING else int(updated_ns),
+                            ),
+                        )
+                self._conn.execute(
+                    """
+                    UPDATE financial_outbox
+                       SET state = ?, updated_ns = ?,
+                           broker_order_id = CASE WHEN ? = '' THEN broker_order_id ELSE ? END,
+                           detail = ?
+                     WHERE outbox_idempotency_key = ?
+                    """,
+                    (
+                        str(OutboxState.COMMITTED),
+                        int(updated_ns),
+                        broker_order_id,
+                        broker_order_id,
+                        detail,
+                        str(key),
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def partial_fill_totals(self) -> dict[str, int]:
+        """Cumulative ``PARTIALLY_FILLED`` quantity per outbox key."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT outbox_key, SUM(CAST(filled_qty_micros AS INTEGER)) AS total
+                  FROM order_ack_inbox
+                 WHERE state = ? AND applied = 1
+                 GROUP BY outbox_key
+                """,
+                (str(BrokerAckState.PARTIALLY_FILLED),),
+            ).fetchall()
+        return {str(row[0]): int(row[1] or 0) for row in rows}
+
     def get_outbox(self, key: str) -> dict[str, Any] | None:
         with self._lock:
             cursor = self._conn.execute(
@@ -1201,6 +1348,67 @@ class LedgerStore:
             ).fetchone()
         return row is not None
 
+    # -- positions (V2.8 Pass 1) -----------------------------------------
+    def write_position(
+        self,
+        silo: str,
+        symbol: str,
+        *,
+        qty_micros: int,
+        price_micros: int,
+        notional_micros: int,
+        updated_ns: int | None = None,
+    ) -> None:
+        """Upsert one surviving position row.
+
+        A position is workspace state that must outlive the process: before
+        Pass 1 the book kept positions in a plain ``dict``, so every restart
+        silently flattened the portfolio while the transfers and balances were
+        correctly replayed from the journal.  The row is keyed by
+        ``(silo, symbol)`` and stored as exact integer micro-text.
+        """
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO ledger_positions
+                    (silo, symbol, qty_micros, price_micros, notional_micros, updated_ns)
+                VALUES (?,?,?,?,?,?)
+                ON CONFLICT(silo, symbol) DO UPDATE SET
+                    qty_micros = excluded.qty_micros,
+                    price_micros = excluded.price_micros,
+                    notional_micros = excluded.notional_micros,
+                    updated_ns = excluded.updated_ns
+                """,
+                (
+                    str(silo),
+                    str(symbol),
+                    str(int(qty_micros)),
+                    str(int(price_micros)),
+                    str(int(notional_micros)),
+                    int(updated_ns if updated_ns is not None else time.time_ns()),
+                ),
+            )
+
+    def delete_position(self, silo: str, symbol: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM ledger_positions WHERE silo = ? AND symbol = ?",
+                (str(silo), str(symbol)),
+            )
+
+    def position_rows(self) -> list[dict[str, Any]]:
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                SELECT silo, symbol, qty_micros, price_micros, notional_micros, updated_ns
+                  FROM ledger_positions
+                 ORDER BY silo, symbol
+                """
+            )
+            rows = cursor.fetchall()
+            columns = [c[0] for c in cursor.description]
+        return [dict(zip(columns, row)) for row in rows]
+
     # -- lifecycle --------------------------------------------------------
     def reset_journal(self) -> None:
         """Truncate every mutable journal table (V1.1 clean-slate reset).
@@ -1215,6 +1423,7 @@ class LedgerStore:
                 "financial_outbox",
                 "order_ack_inbox",
                 "tax_lots",
+                "ledger_positions",
             ):
                 self._conn.execute(f"DELETE FROM {table}")
             self._conn.commit()
@@ -1608,6 +1817,22 @@ class IBORLedger:
             )
             debit.check()
             credit.check()
+        # Positions are replayed last: they carry no balance semantics, so they
+        # cannot influence the ``debits_must_not_exceed_credits`` re-validation
+        # above, but a restarted process must show the book it crashed with.
+        self._replay_positions()
+
+    def _replay_positions(self) -> None:
+        self._positions.clear()
+        for row in self.store.position_rows():
+            qty = int(row["qty_micros"])
+            if qty == 0:
+                continue
+            self._positions[(str(row["silo"]), str(row["symbol"]))] = {
+                "qty_micros": qty,
+                "price_micros": int(row["price_micros"]),
+                "notional_micros": int(row["notional_micros"]),
+            }
 
     def _require_pending(self, transfer_id: int) -> Transfer:
         transfer = self._transfers.get(int(transfer_id))
@@ -1789,10 +2014,90 @@ class IBORLedger:
         record = {
             "qty_micros": int(qty_micros),
             "price_micros": int(price_micros),
-            "notional_micros": (int(qty_micros) * int(price_micros)) // MICROS_PER_UNIT,
+            "notional_micros": (abs(int(qty_micros)) * int(price_micros)) // MICROS_PER_UNIT,
         }
-        self._positions[(str(silo), str(symbol))] = record
+        key = (str(silo), str(symbol))
+        self._positions[key] = record
+        # V2.8 Pass 1: a position is not a cache.  Replaying only the transfer
+        # journal used to restore balances but flatten the book on restart.
+        self.store.write_position(
+            key[0],
+            key[1],
+            qty_micros=record["qty_micros"],
+            price_micros=record["price_micros"],
+            notional_micros=record["notional_micros"],
+        )
         return record
+
+    def accumulate_position(
+        self,
+        silo: str,
+        symbol: str,
+        *,
+        side: str,
+        filled_qty_micros: int,
+        fill_price_micros: int,
+        now_ns: int | None = None,
+    ) -> dict[str, int]:
+        """Apply one fill to the signed net position and persist it atomically.
+
+        ``BUY`` adds ``+qty`` and ``SELL`` adds ``-qty``.  The average price is
+        a weighted average over the absolute open quantity, computed in exact
+        integer micros, and a position that nets flat is removed (not left as a
+        phantom zero row that would still show up on the cockpit).
+        """
+        qty = abs(int(filled_qty_micros))
+        price = int(fill_price_micros)
+        if qty < 0 or price < 0:
+            raise LedgerError("fill quantity and price must be non-negative")
+        sign = -1 if str(side).upper() == "SELL" else 1
+        if str(side).upper() not in ("BUY", "SELL"):
+            raise LedgerError(f"unknown position side {side!r}")
+        delta = sign * qty
+        key = (str(silo), str(symbol))
+        with self._lock:
+            current = self._positions.get(key)
+            open_qty = int(current["qty_micros"]) if current else 0
+            open_price = int(current["price_micros"]) if current else 0
+            new_qty = open_qty + delta
+            if new_qty == 0:
+                flat = {
+                    "qty_micros": 0,
+                    "price_micros": 0,
+                    "notional_micros": 0,
+                    "flat": True,
+                }
+                self._positions.pop(key, None)
+                self.store.delete_position(key[0], key[1])
+                return flat
+            if open_qty == 0 or (open_qty > 0) == (delta > 0):
+                # Same direction (or from flat): quantity-weighted average.
+                total_qty = abs(open_qty) + qty
+                new_price = (
+                    (abs(open_qty) * open_price) + (qty * price)
+                ) // total_qty
+            elif abs(delta) < abs(open_qty):
+                # Partial reduction: the surviving lot keeps its own basis.
+                new_price = open_price
+            else:
+                # The fill flips the book through flat; the excess is priced at
+                # the fill, never at the retired average.
+                new_price = price
+            record = {
+                "qty_micros": int(new_qty),
+                "price_micros": int(new_price),
+                "notional_micros": (abs(int(new_qty)) * int(new_price)) // MICROS_PER_UNIT,
+            }
+            self._positions[key] = record
+            self.store.write_position(
+                key[0],
+                key[1],
+                qty_micros=record["qty_micros"],
+                price_micros=record["price_micros"],
+                notional_micros=record["notional_micros"],
+                updated_ns=now_ns,
+            )
+            return dict(record)
 
     def position(self, silo: str, symbol: str) -> dict[str, int] | None:
         return self._positions.get((str(silo), str(symbol)))
@@ -1900,6 +2205,8 @@ class Reservation:
     created_ns: int = 0
     updated_ns: int = 0
     duplicate: bool = False
+    #: V2.8 Pass 1: quantity actually filled (cumulative for partial fills).
+    filled_qty_micros: int = 0
 
     @property
     def is_pending(self) -> bool:
@@ -2038,6 +2345,7 @@ class CrashAtomicOutbox:
         self.latency_budget_ns = int(latency_budget_ns)
         self._reservations: dict[str, Reservation] = {}
         self._by_transfer: dict[int, str] = {}
+        self._partial_filled: dict[str, int] = {}
         self._lock = threading.RLock()
         self._last_latency_ns = 0
         self._replay()
@@ -2070,6 +2378,9 @@ class CrashAtomicOutbox:
             self._by_transfer[reservation.pending_transfer_id] = (
                 reservation.outbox_idempotency_key
             )
+        totals = getattr(self.store, "partial_fill_totals", None)
+        if callable(totals):
+            self._partial_filled = dict(totals())
 
     # -- cost model -------------------------------------------------------
     def lock_amounts(
@@ -2169,8 +2480,16 @@ class CrashAtomicOutbox:
         now_ns: int | None = None,
         realized_net_micros: int | None = None,
         ratchet: "InSiloProfitRatchet | None" = None,
+        filled_qty_micros: int | None = None,
     ) -> Reservation:
-        """Broker FILLED: post the pending transfer (idempotent)."""
+        """Broker FILLED: settle exactly the filled quantity (idempotent).
+
+        ``filled_qty_micros`` is optional for backwards compatibility.  When it
+        is supplied and smaller than the reserved quantity, only the exact
+        integer proportional share of the lock is posted and the remainder is
+        released; an over-fill raises instead of being silently clamped, because
+        clamping would debit a quantity the venue never confirmed.
+        """
         stamp = int(now_ns if now_ns is not None else time.time_ns())
         with self._lock:
             reservation = self._require(key)
@@ -2180,6 +2499,24 @@ class CrashAtomicOutbox:
                 raise OutboxStateError(
                     f"outbox key {key[:12]}... is VOIDED and cannot be committed"
                 )
+            filled: int | None = None
+            if filled_qty_micros is not None:
+                filled = int(filled_qty_micros)
+                if filled < 0:
+                    raise OutboxStateError("NEGATIVE_FILL_QTY")
+                if filled > reservation.qty_micros:
+                    raise OutboxStateError("OVERFILL_EXCEEDS_RESERVED_QTY")
+                if filled == 0:
+                    raise OutboxStateError("ZERO_FILL_CANNOT_COMMIT")
+            if filled is not None and filled < reservation.qty_micros:
+                return self._commit_partial(
+                    reservation,
+                    filled=filled,
+                    broker_order_id=broker_order_id,
+                    stamp=stamp,
+                    realized_net_micros=realized_net_micros,
+                    ratchet=ratchet,
+                )
             transfer = self.ledger.post_pending(
                 reservation.pending_transfer_id, now_ns=stamp, persist=False
             )
@@ -2188,6 +2525,7 @@ class CrashAtomicOutbox:
                 state=OutboxState.COMMITTED,
                 updated_ns=stamp,
                 broker_order_id=broker_order_id or reservation.broker_order_id,
+                filled_qty_micros=reservation.qty_micros,
             )
             # One atomic commit for the ledger phase and the outbox state: a
             # crash can no longer replay a POSTED transfer with a PENDING
@@ -2200,6 +2538,66 @@ class CrashAtomicOutbox:
                 broker_order_id=broker_order_id,
                 detail="broker FILLED",
             )
+            self._partial_filled.pop(str(key), None)
+        if realized_net_micros is not None and ratchet is not None:
+            ratchet.apply(updated.silo, realized_net_micros, now_ns=stamp)
+        return updated
+
+    def _commit_partial(
+        self,
+        reservation: Reservation,
+        *,
+        filled: int,
+        broker_order_id: str,
+        stamp: int,
+        realized_net_micros: int | None = None,
+        ratchet: "InSiloProfitRatchet | None" = None,
+    ) -> Reservation:
+        """Release the whole lock, then re-post only the filled share."""
+        key = reservation.outbox_idempotency_key
+        filled_notional = (
+            reservation.notional_micros * filled
+        ) // reservation.qty_micros
+        filled_lock = (
+            reservation.total_lock_micros * filled
+        ) // reservation.qty_micros
+        original = self.ledger.void_pending(
+            reservation.pending_transfer_id, now_ns=stamp, persist=False
+        )
+        settled: Transfer | None = None
+        if filled_lock > 0:
+            settled = self.ledger.create_pending(
+                reservation.silo,
+                debit=str(reservation.vault),
+                credit=str(AccountCode.CASH),
+                amount_micros=filled_lock,
+                code=int(TransferCode.FILL_SETTLEMENT),
+                now_ns=stamp,
+                persist=False,
+            )
+            self.ledger.post_pending(settled.transfer_id, now_ns=stamp, persist=False)
+        self.store.settle_partial_outbox(
+            original=original,
+            settled=settled,
+            key=key,
+            updated_ns=stamp,
+            broker_order_id=broker_order_id,
+            detail=(
+                f"PARTIAL_FILL {filled}/{reservation.qty_micros}"
+                f" lock={filled_lock} notional={filled_notional}"
+            ),
+        )
+        self._by_transfer.pop(int(reservation.pending_transfer_id), None)
+        if settled is not None:
+            self._by_transfer[int(settled.transfer_id)] = key
+        self._partial_filled.pop(key, None)
+        updated = self._replace(
+            reservation,
+            state=OutboxState.COMMITTED,
+            updated_ns=stamp,
+            broker_order_id=broker_order_id or reservation.broker_order_id,
+            filled_qty_micros=filled,
+        )
         if realized_net_micros is not None and ratchet is not None:
             ratchet.apply(updated.silo, realized_net_micros, now_ns=stamp)
         return updated
@@ -2354,6 +2752,37 @@ class CrashAtomicOutbox:
             reason="BASKET_RESERVED",
         )
 
+    def record_partial_fill(self, ack: BrokerAck) -> Reservation:
+        """Track a ``PARTIALLY_FILLED`` ack without settling 100%.
+
+        The cumulative filled quantity is validated against the reservation and
+        journalled in ``financial_outbox.detail``; nothing is posted until a
+        terminal ``FILLED`` ack arrives, at which point :meth:`commit` settles
+        exactly the cumulative quantity.
+        """
+        with self._lock:
+            reservation = self._require(ack.outbox_idempotency_key)
+            if not reservation.is_pending:
+                return reservation
+            increment = int(ack.filled_qty_micros)
+            if increment < 0:
+                raise OutboxStateError("NEGATIVE_FILL_QTY")
+            if increment > reservation.qty_micros:
+                raise OutboxStateError("OVERFILL_EXCEEDS_RESERVED_QTY")
+            cumulative = self._partial_filled.get(
+                reservation.outbox_idempotency_key, 0
+            ) + increment
+            if cumulative > reservation.qty_micros:
+                raise OutboxStateError("OVERFILL_EXCEEDS_RESERVED_QTY")
+            self._partial_filled[reservation.outbox_idempotency_key] = cumulative
+            self.store.update_outbox(
+                reservation.outbox_idempotency_key,
+                state=str(OutboxState.PENDING),
+                updated_ns=int(ack.received_ns),
+                detail=f"PARTIALLY_FILLED {cumulative}/{reservation.qty_micros}",
+            )
+            return reservation
+
     def handle_ack(self, ack: BrokerAck) -> AckResult:
         """Apply one broker ack with inbox-level de-duplication."""
         if not self.store.write_ack(ack):
@@ -2366,11 +2795,17 @@ class CrashAtomicOutbox:
             )
         try:
             if ack.state is BrokerAckState.FILLED:
+                cumulative = self._partial_filled.get(ack.outbox_idempotency_key, 0)
+                reported = int(ack.filled_qty_micros)
+                filled = reported if reported > 0 else cumulative
                 reservation = self.commit(
                     ack.outbox_idempotency_key,
                     broker_order_id=ack.broker_order_id,
                     now_ns=ack.received_ns,
+                    filled_qty_micros=filled if filled > 0 else None,
                 )
+            elif ack.state is BrokerAckState.PARTIALLY_FILLED:
+                reservation = self.record_partial_fill(ack)
             elif ack.state in (
                 BrokerAckState.CANCELED,
                 BrokerAckState.REJECTED,
@@ -2462,6 +2897,7 @@ class CrashAtomicOutbox:
         """
         with self._lock:
             voided = 0
+            void_failures: list[str] = []
             for reservation in list(self._reservations.values()):
                 if not reservation.is_pending:
                     continue
@@ -2469,11 +2905,15 @@ class CrashAtomicOutbox:
                 try:
                     self.ledger.void_pending(transfer_id)
                     voided += 1
-                except Exception:  # pragma: no cover - already replayed away
-                    pass
+                except Exception as exc:
+                    # V2.8 Pass 1: a reset that could not release a hold is not
+                    # a clean slate.  The receipt names every transfer that is
+                    # still encumbered instead of swallowing the failure.
+                    void_failures.append(f"{transfer_id}:{type(exc).__name__}:{exc}")
             remaining = len(self._reservations)
             self._reservations.clear()
             self._by_transfer.clear()
+            self._partial_filled.clear()
             self._last_latency_ns = 0
             reset_journal = getattr(self.store, "reset_journal", None)
             if callable(reset_journal):
@@ -2482,6 +2922,8 @@ class CrashAtomicOutbox:
                 "reservations_cleared": remaining,
                 "pending_voided": voided,
                 "pending": self.pending_count,
+                "void_failures": void_failures,
+                "clean_slate": not void_failures,
             }
 
     # -- internals --------------------------------------------------------
@@ -2661,6 +3103,9 @@ class ReconcileReport:
     drift_bound: float
     rows: tuple[dict[str, Any], ...] = ()
     repair_action: str = ""
+    #: ``False`` when no broker statement was registered for the silo, i.e. the
+    #: pass compared the IBOR against nothing and must not claim agreement.
+    statement_available: bool = True
 
     @property
     def drift_pct(self) -> float:
@@ -2677,6 +3122,7 @@ class ReconcileReport:
             "frozen": self.frozen,
             "drift_bound": self.drift_bound,
             "repair_action": self.repair_action,
+            "statement_available": self.statement_available,
             "rows": list(self.rows),
         }
 
@@ -2815,23 +3261,32 @@ class LiveReconciler:
                 }
             )
 
-        # Any internal position with no broker counterpart is a full breach.
-        for composite, record in internal_positions.items():
-            symbol = composite.split(":", 1)[1]
-            if (silo, symbol) in self._broker_positions:
-                continue
-            if int(record["qty_micros"]) == 0:
-                continue
-            rows.append(
-                {
-                    "symbol": symbol,
-                    "internal_qty_micros": int(record["qty_micros"]),
-                    "broker_qty_micros": 0,
-                    "drift": 1.0,
-                    "breached": True,
-                }
-            )
-            max_drift = 1.0
+        # Any internal position with no broker counterpart is a full breach --
+        # but only when a broker statement was actually registered for this silo.
+        # V2.8 Pass 1 populates the IBOR position book from every fill, so an
+        # *empty* broker book is no longer "the paper book agrees it is flat"; it
+        # is "no statement was supplied".  Inventing a broker truth of zero would
+        # freeze every silo the moment it opened a position.
+        statement_available = any(
+            owner == silo for owner, _symbol in self._broker_positions
+        )
+        if statement_available:
+            for composite, record in internal_positions.items():
+                symbol = composite.split(":", 1)[1]
+                if (silo, symbol) in self._broker_positions:
+                    continue
+                if int(record["qty_micros"]) == 0:
+                    continue
+                rows.append(
+                    {
+                        "symbol": symbol,
+                        "internal_qty_micros": int(record["qty_micros"]),
+                        "broker_qty_micros": 0,
+                        "drift": 1.0,
+                        "breached": True,
+                    }
+                )
+                max_drift = 1.0
 
         breached = max_drift > self.drift_bound
         repair_action = ""
@@ -2851,6 +3306,7 @@ class LiveReconciler:
             max_drift=max_drift,
             breached=breached,
             frozen=self.guard.is_frozen(silo),
+            statement_available=statement_available,
             drift_bound=self.drift_bound,
             rows=tuple(rows),
             repair_action=repair_action,
@@ -2978,6 +3434,9 @@ class TrancheGuard:
         self._states: dict[str, TrancheRiskState] = {}
         self._lock = threading.RLock()
         self._breaches: list[TrancheBreach] = []
+        #: V2.8 Pass 1: fail-closed latch read telemetry.
+        self._latch_read_errors = 0
+        self._last_latch_error = ""
 
     # -- registration -----------------------------------------------------
     def register(self, tranche: TrancheRiskState) -> TrancheRiskState:
@@ -3034,6 +3493,15 @@ class TrancheGuard:
             return tuple(self._states.values())
 
     def is_halted(self, tranche_id: str) -> bool:
+        """Return ``True`` when the tranche must not initiate.
+
+        Fail-closed (V2.8 Pass 1): an unreadable SHM latch is an *unknown*
+        state, and the only safe reading of an unknown halt state is "halted".
+        The previous ``except: return False`` resumed a tranche precisely when
+        the latch had become untrustworthy, which is the one condition the
+        latch exists to prevent.  Read failures are counted in
+        ``_latch_read_errors`` and surfaced by :meth:`snapshot`.
+        """
         with self._lock:
             state = self._states.get(str(tranche_id))
             if state is not None and state.status is TrancheStatus.HALTED:
@@ -3041,8 +3509,10 @@ class TrancheGuard:
         if self._latch is not None:
             try:
                 return bool(self._latch.is_halted(str(tranche_id)))
-            except Exception:  # pragma: no cover - a latch must never raise
-                return False
+            except Exception as exc:
+                self._latch_read_errors += 1
+                self._last_latch_error = f"{type(exc).__name__}: {exc}"
+                return True
         return False
 
     def record_realized(
@@ -3159,6 +3629,9 @@ class TrancheGuard:
                 "dll_micros": self._dll_micros,
                 "stop_fraction": self._stop_fraction,
                 "global_halt": False,
+                "latch_read_errors": int(self._latch_read_errors),
+                "last_latch_error": self._last_latch_error,
+                "latch_fail_closed": True,
             }
 
 

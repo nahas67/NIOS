@@ -63,6 +63,7 @@ from ring0_vault.ibor.ledger_outbox import (
     OverdraftError,
     Reservation,
     SiloGuard,
+    to_micros,
 )
 
 from ring0_vault.conformal_copula_gate import (
@@ -1819,6 +1820,7 @@ class SmartOMS:
         strict_instruments: bool = False,
         drawdown: DrawdownCircuitBreaker | None = None,
         margin_provider: Callable[[str], int | None] | None = None,
+        kill_latch: Any = None,
     ) -> None:
         self.outbox = outbox
         self.bus = bus
@@ -1834,6 +1836,11 @@ class SmartOMS:
             raise TypeError("margin_provider must be callable")
         self.drawdown = drawdown if drawdown is not None else DrawdownCircuitBreaker()
         self.margin_provider = margin_provider
+        #: V2.8 Pass 1: the Tier-0 global kill latch.  Ring 0 accepted halted
+        #: execution paths before this: ``submit_maker_peg``/``submit_twap``
+        #: never consulted it, so a tripped kill switch only stopped the
+        #: gateway while a direct Ring 0 caller could still stage an order.
+        self.kill_latch = kill_latch
         self._lock = threading.RLock()
         self._chasers: dict[str, MakerPegChaser] = {}
         self._events: list[ExecutionEvent] = []
@@ -1841,6 +1848,23 @@ class SmartOMS:
         # V1.9 (E4): the strict order lifecycle FSM, with ExecID de-duplication
         # and the venue-authoritative LeavesQty.
         self.lifecycle = OrderLifecycleTracker()
+
+    # -- interlocks -------------------------------------------------------
+    def _check_interlocks(self, silo: str) -> None:
+        """Fail closed on the global halt latch and the per-silo freeze.
+
+        Both raise ``ValueError("<CODE>")`` so the Ring 3 gateway can render the
+        exact code (``409``) instead of a generic 422.
+        """
+        latch = self.kill_latch
+        if latch is not None:
+            halted = latch.is_halted
+            if callable(halted):
+                halted = halted()
+            if bool(halted):
+                raise ValueError("GLOBAL_HALTED")
+        if self.guard.is_frozen(str(silo)):
+            raise ValueError("SILO_FROZEN")
 
     # -- contract enforcement ---------------------------------------------
     def validate_proposal(self, proposal: Any) -> InstrumentCheck:
@@ -1992,6 +2016,7 @@ class SmartOMS:
         stamp = int(now_ns if now_ns is not None else time.time_ns())
         bid, ask = float(book[0]), float(book[1])
         with self._lock:
+            self._check_interlocks(str(proposal.silo))
             self.validate_proposal(proposal)
             chaser = MakerPegChaser(
                 order_id=str(proposal.proposal_id),
@@ -2035,6 +2060,7 @@ class SmartOMS:
     ) -> IcebergPlan:
         plan = self.slicer.plan(float(proposal.qty), top_of_book_qty)
         with self._lock:
+            self._check_interlocks(str(proposal.silo))
             self.validate_proposal(proposal)
             self.publish_execution(
                 ExecutionEvent(
@@ -2135,6 +2161,18 @@ class SmartOMS:
                 now_ns=stamp,
                 realized_net_micros=realized_net_micros,
                 ratchet=self.ratchet,
+            )
+            # V2.8 Pass 1: a fill must move the durable position, otherwise the
+            # book shows cash leaving the silo with nothing arriving, and the
+            # cockpit's ``positions`` block stays empty forever.
+            fill_price = chaser.price if price is None else float(price)
+            self.ledger.accumulate_position(
+                chaser.silo,
+                chaser.symbol,
+                side=chaser.side,
+                filled_qty_micros=to_micros(chaser.qty),
+                fill_price_micros=to_micros(fill_price),
+                now_ns=stamp,
             )
             self.publish_execution(
                 ExecutionEvent(
@@ -2423,6 +2461,10 @@ class SmartOMS:
     ) -> dict[str, Any]:
         """Submit a freeze-compliant child set under one parent key."""
         stamp = int(now_ns if now_ns is not None else time.time_ns())
+        # A frozen silo or a tripped global latch must be rejected *before* the
+        # first child reserves capital: the slices are separate outbox holds and
+        # a half-submitted child set is exactly what the freeze exists to stop.
+        self._check_interlocks(str(proposal.silo))
         slices = self.freeze_slices(str(proposal.symbol), float(proposal.qty))
         parent_key = hashlib.sha256(
             f"{proposal.proposal_id}:{proposal.symbol}:{proposal.qty}:{stamp}".encode("utf-8")
@@ -2687,7 +2729,14 @@ class OrderLifecycle:
             }
         self.exec_ids.add(token)
         qty = max(0.0, float(last_qty))
-        self.filled_qty = min(self.qty, round(self.filled_qty + qty, 8))
+        projected = round(self.filled_qty + qty, 8)
+        # V2.8 Pass 1: an execution that would fill more than the order quantity
+        # is a venue/local-state disagreement, not a rounding artifact.  The old
+        # ``min(self.qty, ...)`` silently clamped it, which booked a loss the
+        # ledger had already settled and hid the over-fill from every audit.
+        if projected > float(self.qty) + 1e-9:
+            raise OrderLifecycleViolation("OVERFILL_EXCEEDS_ORDER_QTY")
+        self.filled_qty = projected
         authoritative = max(0.0, float(leaves_qty))
         self.leaves_qty = min(self.qty, authoritative)
         if self.leaves_qty <= 0.0 and self.state in (

@@ -344,4 +344,4 @@ def test_api_file_lives_outside_repository() -> None:
 def test_suite_is_registered_as_number_41() -> None:
     runbook = (ROOT / "RUNBOOK.md").read_text(encoding="utf-8")
     assert SUITE_NAME in runbook
-    assert "43 suites" in runbook
+    assert "44 suites" in runbook

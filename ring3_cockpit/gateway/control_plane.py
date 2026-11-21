@@ -104,6 +104,7 @@ from ring0_vault.ibor.ledger_outbox import (
     CrashAtomicOutbox,
     IBORLedger,
     SiloGuard,
+    from_micros,
 )
 from ring0_vault.ibor.tax_and_cost_engine import (
     COST_FLOOR_BPS as STATUTORY_COST_FLOOR_BPS,
@@ -1838,6 +1839,10 @@ class ControlPlane(V21ControlPlaneMixin):
         # using.  Hardcoding ``"PAPER"`` made a live-elevated session look like
         # a paper one in every payload it fetched.
         self._workspace_mode: str = "PAPER"
+        # V2.8 Pass 1: fail-closed margin telemetry.  ``free_margin_micros``
+        # answers ``0`` on a read failure (blocking the order) and counts it here.
+        self._margin_read_errors: int = 0
+        self._last_margin_error: str = ""
         # V2.7 (PART 3.5): a best-effort journal/WAL write used to fail in total
         # silence, so an operator could not distinguish a durable workspace from
         # one whose disk was full.  Every swallowed persistence failure is
@@ -3067,6 +3072,26 @@ class ControlPlane(V21ControlPlaneMixin):
 
         from ring0_vault.silos.silo_registry import broker_credentials_present
 
+        # V2.8 Pass 1: the sandbox venue is still a real outbound order path.
+        # It used to bypass both interlocks, so a halted or frozen silo could
+        # still reach a broker socket through the testnet bridge.
+        if self._halted():
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "GLOBAL_HALTED: the global kill latch is HALTED; no testnet "
+                    "order may be dispatched while the book is halted"
+                ),
+            )
+        guard = getattr(self, "guard", None)
+        if guard is not None and bool(guard.is_frozen(str(request.silo))):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"SILO_FROZEN: {request.silo} is frozen by reconciliation drift; "
+                    "repair the ledger before dispatching testnet orders"
+                ),
+            )
         if not broker_credentials_present(request.venue, vault=self.broker_vault):
             raise HTTPException(
                 status_code=409,
@@ -3187,6 +3212,82 @@ class ControlPlane(V21ControlPlaneMixin):
             # so it is deliberately *not* counted in ``persist_errors``.
             return {}
         return dict(state) if isinstance(state, Mapping) else {}
+
+    # -- V2.8 Pass 1: durable paper-order idempotency ---------------------
+    _IDEMPOTENCY_SECTION = "paper_order_receipts"
+
+    def _durable_idempotency_receipt(self, key: str) -> dict[str, Any] | None:
+        """Return the journalled receipt for ``key`` (survives a restart).
+
+        The in-process ``_idempotent_receipts`` cache is bounded and volatile, so
+        a restart used to forget every key while the ledger kept the debit: the
+        same ``idempotency_key`` then double-submitted.  The receipt now rides the
+        atomic WAL journal under ``paper_order_receipts``, which
+        ``reset_workspace`` wipes with the rest of the workspace.
+        """
+        receipts = self._journal_load().get(self._IDEMPOTENCY_SECTION)
+        if not isinstance(receipts, Mapping):
+            return None
+        cached = receipts.get(str(key))
+        return dict(cached) if isinstance(cached, Mapping) else None
+
+    def _persist_idempotency_receipt(
+        self, key: str, receipt: Mapping[str, Any]
+    ) -> None:
+        journal = getattr(self, "state_journal", None)
+        if journal is None:
+            return
+        try:
+            state = self._journal_load()
+            receipts = state.get(self._IDEMPOTENCY_SECTION)
+            receipts = dict(receipts) if isinstance(receipts, Mapping) else {}
+            receipts[str(key)] = _jsonable(dict(receipt))
+            overflow = len(receipts) - int(self._max_idempotent_receipts)
+            if overflow > 0:
+                for stale in list(receipts)[:overflow]:
+                    receipts.pop(stale, None)
+            journal.update(**{self._IDEMPOTENCY_SECTION: receipts})
+        except Exception as exc:  # best effort, but never silent
+            self._record_persist_error(exc)
+
+    def _outbox_idempotency_replay(
+        self, idem: str
+    ) -> dict[str, Any] | None:
+        """Fallback replay: the durable outbox already holds this submission.
+
+        ``submit_paper_order`` derives ``proposal_id`` deterministically from the
+        idempotency key, and the outbox row is file-backed, so an interrupted
+        restart that lost the journal section can still prove the order exists.
+        """
+        try:
+            prefix = f"paper-idem-{_sha256_hex(idem)[:24]}"
+            for reservation in self.outbox.all_reservations():
+                if str(getattr(reservation, "proposal_id", "")) != prefix:
+                    continue
+                return {
+                    "status": "DUPLICATE",
+                    "mode": "PAPER",
+                    "page": "orders",
+                    "silo": str(reservation.silo),
+                    "symbol": str(reservation.symbol),
+                    "side": str(reservation.side),
+                    "quantity": from_micros(reservation.qty_micros),
+                    "order_id": str(
+                        reservation.broker_order_id
+                        or reservation.outbox_idempotency_key
+                    ),
+                    "filled": False,
+                    "fill_price": from_micros(reservation.price_micros),
+                    "notional_micros": int(reservation.notional_micros),
+                    "realized_net_micros": 0,
+                    "receipt": _jsonable(reservation) or {},
+                    "duplicate": True,
+                    "idempotent_replay": True,
+                    "generated_at_ns": time.time_ns(),
+                }
+        except Exception:
+            return None
+        return None
 
     def _restore_journal(self) -> None:
         state = self._journal_load()
@@ -3671,25 +3772,31 @@ class ControlPlane(V21ControlPlaneMixin):
         """Free initial margin available to new entries in ``silo``.
 
         Returned in integer micro-units. ``None`` means "margin is not
-        constraining": an un-funded (Clean-Slate) silo stays permissive so
-        the V1.1 clean-slate paper contract keeps working. Once the silo
-        holds capital, the available margin is the vault total minus whatever
-        the crash-atomic outbox has already reserved.
+        constraining", and it is returned **only** for a genuinely clean-slate
+        workspace (``_clean_slate_active`` and a zero vault total read without a
+        single error).
+
+        V2.8 Pass 1 made every other failure path fail *closed*: an unreadable
+        vault book or an unreadable outbox used to answer ``None`` -- i.e.
+        "unlimited margin" -- which is the opposite of what an error in the
+        margin source should mean.  Any read failure increments
+        ``_margin_read_errors`` and returns ``0`` so ``SmartOMS`` rejects the
+        order with ``INSUFFICIENT_MARGIN``.
         """
 
         try:
             balances = self.ledger.vault_balances(str(silo))
-        except Exception:
-            return None
-        total = 0
-        try:
+            total = 0
             for value in dict(balances).values():
                 total += int(value or 0)
-        except Exception:
-            return None
-        if total <= 0:
-            return None
-        reserved = 0
+        except Exception as exc:
+            self._margin_read_errors = int(
+                getattr(self, "_margin_read_errors", 0)
+            ) + 1
+            self._last_margin_error = (
+                f"VAULT_BALANCES:{type(exc).__name__}:{exc}"
+            )[:400]
+            return 0
         try:
             # V2.7: ``CrashAtomicOutbox`` exposes the live holds through
             # ``open_reservations()``.  Asking for a non-existent
@@ -3698,6 +3805,7 @@ class ControlPlane(V21ControlPlaneMixin):
             # unlimited while the outbox was fully committed.
             rows = getattr(self.outbox, "open_reservations", None)
             rows = rows() if callable(rows) else []
+            reserved = 0
             for row in rows:
                 row_silo = str(getattr(row, "silo", "") or "")
                 if row_silo and row_silo != str(silo):
@@ -3706,8 +3814,18 @@ class ControlPlane(V21ControlPlaneMixin):
                 if state in {"SETTLED", "RELEASED", "CANCELLED"}:
                     continue
                 reserved += int(getattr(row, "notional_micros", 0) or 0)
-        except Exception:
-            reserved = 0
+        except Exception as exc:
+            self._margin_read_errors = int(
+                getattr(self, "_margin_read_errors", 0)
+            ) + 1
+            self._last_margin_error = (
+                f"OPEN_RESERVATIONS:{type(exc).__name__}:{exc}"
+            )[:400]
+            return 0
+        if total <= 0 and reserved <= 0 and bool(
+            getattr(self, "_clean_slate_active", False)
+        ):
+            return None
         return max(0, int(total - reserved))
 
     def _known_silos(self) -> list[str]:
@@ -3761,6 +3879,28 @@ class ControlPlane(V21ControlPlaneMixin):
                         "idempotent_replay": True,
                         "generated_at_ns": time.time_ns(),
                     }
+            # V2.8 Pass 1: the in-memory cache dies with the process, the debit
+            # does not.  Fall through to the durable WAL receipt, then to the
+            # file-backed outbox row, before reserving a second time.
+            durable = self._durable_idempotency_receipt(idem)
+            if durable is not None:
+                with self._state_lock:
+                    self._idempotent_receipts[idem] = durable
+                    self._idempotency_order.append(idem)
+                return {
+                    **durable,
+                    "duplicate": True,
+                    "idempotent_replay": True,
+                    "generated_at_ns": time.time_ns(),
+                }
+            replay = self._outbox_idempotency_replay(idem)
+            if replay is not None:
+                return {
+                    **replay,
+                    "duplicate": True,
+                    "idempotent_replay": True,
+                    "generated_at_ns": time.time_ns(),
+                }
         guard = self.guard
         if guard is not None and bool(guard.is_frozen(request.silo)):
             raise HTTPException(
@@ -3956,6 +4096,17 @@ class ControlPlane(V21ControlPlaneMixin):
                         ratchet=getattr(self.oms, "ratchet", None),
                     )
                     filled = True
+                    # V2.8 Pass 1: the TWAP path filled the outbox but never the
+                    # position book, so a swept iceberg left cash debited and
+                    # nothing held.
+                    self.ledger.accumulate_position(
+                        str(proposal.silo),
+                        str(proposal.symbol),
+                        side=str(proposal.side),
+                        filled_qty_micros=_to_micros(proposal.qty),
+                        fill_price_micros=_to_micros(price),
+                        now_ns=now + 1,
+                    )
                     with contextlib.suppress(Exception):
                         self.oms.record_execution(
                             ExecutionEvent(
@@ -4047,6 +4198,9 @@ class ControlPlane(V21ControlPlaneMixin):
                 if len(self._idempotency_order) > self._max_idempotent_receipts:
                     oldest = self._idempotency_order.pop(0)
                     self._idempotent_receipts.pop(oldest, None)
+            # V2.8 Pass 1: durable receipt so a restart replays instead of
+            # re-debiting.  A persistence failure is counted, never raised.
+            self._persist_idempotency_receipt(idem, response)
         # ---- V2.1 (G1/G2): a fill closes the loop -------------------------
         # A closing fill runs the profit-split saga; any negative fill, closing
         # or not, writes a post-mortem.  Both are best-effort: a memory or saga

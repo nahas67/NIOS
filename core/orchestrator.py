@@ -289,6 +289,8 @@ class NIOSCoreOrchestrator:
         require_registered_grounding: bool = False,
         clean_slate: bool = False,
         autopilot_enabled: bool | None = None,
+        ledger_path: str | Path | None = None,
+        seed_demo: bool | None = None,
     ) -> None:
         self.strategy_id = str(strategy_id)
         self.silos = tuple(str(s) for s in silos)
@@ -374,14 +376,42 @@ class NIOSCoreOrchestrator:
         )
 
         # ---- Ring 0 -----------------------------------------------------
-        self.store = LedgerStore(in_memory=True)
+        # V2.8 Pass 1: a live boot must own a *durable* IBOR, and it must never
+        # invent 20,000,000,000,000 micros of demo capital out of thin air.
+        # ``ledger_path`` selects the crash-safe file-backed journal
+        # (``WAL`` + ``synchronous=FULL``); a caller that omits it keeps the
+        # historical in-memory demo book every pre-existing test asserts on.
+        self._ledger_path = Path(ledger_path) if ledger_path is not None else None
+        if seed_demo is None:
+            effective_seed_demo = self._ledger_path is None
+        else:
+            effective_seed_demo = bool(seed_demo)
+        if self._ledger_path is not None:
+            self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            self.store = LedgerStore(self._ledger_path, probe=False)
+        else:
+            self.store = LedgerStore(in_memory=True)
         self.ledger = IBORLedger(self.store, silos=self.silos)
-        for silo in self.silos:
-            self.ledger.fund_cash(silo, int(funding_micros) * 4)
-            for vault in VaultName:
-                self.ledger.fund_vault(silo, vault, int(funding_micros))
+        # A journal that already holds rows *is* the truth: seeding on top of it
+        # would double every deposited balance on the second boot.
+        self._replayed_boot = bool(self.store.transfer_journal()) or any(
+            int(value)
+            for silo in self.silos
+            for value in self.ledger.vault_balances(silo).values()
+        )
+        self._seed_demo_capital = bool(effective_seed_demo) and not self._replayed_boot
+        if self._seed_demo_capital:
+            for silo in self.silos:
+                self.ledger.fund_cash(silo, int(funding_micros) * 4)
+                for vault in VaultName:
+                    self.ledger.fund_vault(silo, vault, int(funding_micros))
         self.mirror = ConformalMirror()
-        self.mirror.seed(self.strategy_id, [6.2] * int(seed_fills), shadow_fills=seed_fills)
+        if self._seed_demo_capital:
+            # The 60 synthetic 6.2 bps residuals are demo data.  A durable book
+            # starts with a cold conformal window, exactly like a clean slate.
+            self.mirror.seed(
+                self.strategy_id, [6.2] * int(seed_fills), shadow_fills=seed_fills
+            )
         self.gate = SplitConformal98Gate(self.mirror)
         total_nav = sum(self.ledger.silo_nav_micros(silo) for silo in self.silos)
         self.shield = CrossSiloCopulaShield(nav_micros=total_nav)
@@ -422,6 +452,8 @@ class NIOSCoreOrchestrator:
             guard=self.guard,
             ledger=self.ledger,
             ratchet=self.ratchet,
+            # V2.8 Pass 1: Ring 0's own order entry honours the global latch.
+            kill_latch=self.kill_latch,
         )
         self.adr009 = ADR009ReduceOnlyFastPath(
             signer=self.signer, guard=self.guard, oms=self.oms, ledger=self.ledger
@@ -562,9 +594,10 @@ class NIOSCoreOrchestrator:
             self._working_memory_store = None
             self.working_memory = None
         self.control.working_memory = self.working_memory
-        if self._clean_slate:
+        if self._clean_slate and not self._replayed_boot:
             # Demo funding already ran so every downstream constructor had a
             # positive NAV; wipe it before the operator can ever observe it.
+            # A *replayed* durable book is never wiped by a plain boot.
             self.reset_to_clean_slate()
 
     # -- V1.1 clean slate --------------------------------------------------

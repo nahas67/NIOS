@@ -482,7 +482,7 @@ event.
 ### 1F.7 Release verification for `v3.10.0-V1.9`
 
 ```bash
-python -m pytest tests -q                 # 43 suites, 0 failed, 0 warnings
+python -m pytest tests -q                 # 44 suites, 0 failed, 0 warnings
 python scripts/run_nios.py --smoke-test   # ROWS=23, EXIT=0
 python scripts/preflight_golive.py --fast # 23/23 PASS, EXIT=0
 ```
@@ -585,7 +585,7 @@ Verification commands:
 
 ```bash
 python scripts/run_nios.py --smoke-test          # EXIT=0 required, 22 rows
-python -m pytest tests -q                        # 43 suites, 0 failures, 0 warnings
+python -m pytest tests -q                        # 44 suites, 0 failures, 0 warnings
 python scripts/preflight_golive.py --strict      # go-live readiness certificate, 23/23
 python scripts/preflight_golive.py --fast        # replay smoke receipt (interactive), 23/23
 ```
@@ -621,7 +621,7 @@ carry **zero** `<script>` tags with `src/`, `dist/assets/` and `package.json` ab
 the three gates may be waived.
 
 Release seal for `v4.8.0-V2.8` (operational hardening, seam audit, headless concurrency/restart
-soak): `pytest tests -q` must report **100% pass across all 43 suites, 0 failed, 0 warnings**,
+soak): `pytest tests -q` must report **100% pass across all 44 suites, 0 failed, 0 warnings**,
 `python scripts/run_nios.py --smoke-test` **23/23 EXIT=0 with zero new `nios-smoke-tb-*`
 directories leaked in `%TEMP%`**, `python scripts/preflight_golive.py --fast` **23/23 PASS,
 EXIT=0**, and `python scripts/headless_backend_soak.py` **EXIT=0**. The release removes the
@@ -633,11 +633,27 @@ headless writes/reads plus a full crash-restart rehydration. `src/`, `dist/asset
 `package.json` must stay absent and `dist/index.html` must carry **zero** `<script>` tags.
 None of the four gates may be waived.
 
+Release seal for `v4.8.1-V2.8` (Pass 1: durable IBOR, durable idempotency, exact partial fills,
+honest custody compensation and fail-closed interlocks): `pytest tests -q` must report **100%
+pass across all 44 suites, 0 failed, 0 warnings**, `python scripts/run_nios.py --smoke-test`
+**23/23 EXIT=0 with zero new `nios-smoke-tb-*` directories leaked in `%TEMP%`**,
+`python scripts/preflight_golive.py --fast` **23/23 PASS, EXIT=0**, and
+`python scripts/headless_backend_soak.py` **EXIT=0**. A live boot now passes
+`ledger_path=<data dir>/ibor_ledger.sqlite3` and `seed_demo=False`, so vaults, transfers, outbox
+holds and positions rehydrate from the crash-safe journal instead of being re-seeded with
+`20,000,000,000,000` demo micros; paper-order idempotency receipts are durable across a restart;
+`to_micros` is exact `Decimal` with `ROUND_FLOOR` in both Ring 0 and Ring 2; a partial fill settles
+only the exact proportional share and releases the remainder; an over-fill raises instead of
+clamping; `compensate()` can no longer stamp `COMPENSATED` over an un-reversed venue sweep; and an
+unreadable tranche latch, margin source or halt latch fails closed on every entry path. `src/`,
+`dist/assets/` and `package.json` must stay absent and `dist/index.html` must carry **zero**
+`<script>` tags. None of the four gates may be waived.
+
 Release seal for `v4.3.0-V2.3` (previous, retained for history): `pytest tests -q` had to report
 **100% pass across every suite sealed in that release, 0 failed, 0 warnings** and `python scripts/preflight_golive.py --fast`
 had to report **23/23 PASS, EXIT=0**.
 
-### 3.2a The 43-suite inventory
+### 3.2a The 44-suite inventory
 
 | # | Suite | Covers |
 |---|---|---|
@@ -684,6 +700,7 @@ had to report **23/23 PASS, EXIT=0**.
 | 41 | `tests/test_v2_5_hy4_flash_config_and_live_qa_fixes.py` | **V2.5** `hy4-flash-free` as the only dispatchable model with `MODEL_NOT_ALLOWED` rejection, `load_llm_api_config()` free-form prose/key parsing with `***last4` redaction, `reasoning_content`/`content` response fallback, singular `/api/v2/control/llm/probe` alias with real latency + masked key, and regressions for the operator-QA backend defects found and fixed (no React terminal, no Playwright driver) |
 | 42 | `tests/test_v2_7_surgical_backend_repairs.py` | **V2.7** surgical backend repair of the 33 audited defects: unauthenticated `/api/v2/mcp`, `/mcp/rpc` and `/mcp/messages` closed with a real session, body-inspecting CSRF on the cookie kill switch while read-only MCP calls stay exempt, `NiosCsrfASGIMiddleware` proven to be a pure ASGI middleware rather than `BaseHTTPMiddleware`, live login authenticating before the 23-gate pre-flight, `NiosRuntimeSettings` as a real `NIOS_RUNTIME_*` `BaseSettings` whose risk knobs propagate into `SmartOMS.drawdown` / `PostMortemRecorder`, weekend and out-of-range-year calendar closure, flipped-direction reconciliation drift (`+100` vs `-100` = 200%), `IndependenceVerdict` dataclass handling, `NIFTY` freeze slicing, the OMS lifecycle reaching `FILLED` / `CANCELED`, the profit-split saga's statutory escrow, Binance sweep, ledger compensation and pacing progression, clean-slate conformal rebinding, `to_micros(True)` rejection, WAL/PG16 checkpoint and episodic normalisation, migration preservation across `truncate_all()`, literal-`_` `LIKE` prefixes, 3-tier memory scans and alias invalidation, wall-clock bitemporal stamps, `_calmar` on a wiped-out curve, `hy4-flash-free` transport wiring with `Authorization: Bearer` and an OpenAI-compatible `/chat/completions`, autopilot calendar/`symbols=`/memory vocabulary, WebSocket rolling window and reconnect recovery, NATS locking and real option-chain IV rank |
 | 43 | `tests/test_v2_8_temp_cleanup_seam_hardening_and_soak.py` | **V2.8** operational hardening, seam audit and headless soak: deterministic teardown of every self-owned temporary workspace (`nios-smoke-tb-*`, `nios-tb-*`, `nios-e2e-*`, `nios-runtime-*`, `nios-script-operator-*`, `nios-smoke-recovery-*`, `nios-smoke-testnet-*`) with a Windows-safe bounded-retry `remove_tree`, child-process reap before delete and an `atexit` fallback, `NiosCsrfASGIMiddleware` chunked `/api/v2/mcp/call` replay under a 64 KiB cap (`413 PAYLOAD_TOO_LARGE`), fail-closed malformed JSON without a CSRF header, zero buffering on every SSE route, `ProfitSplitSagaCoordinator` exact `sum(debits) == sum(credits)` conservation with full balance restoration and idempotent `compensate()` across the crypto sweep and virtual-margin-quota paths, `LLMHttp2TransportPool` URL normalization for `/v1`, `/v1/` and `/v1/chat/completions` under `httpx.MockTransport`, multi-thread WAL + `ControlPlane` write safety with zero `SQLITE_BUSY` / `persist_errors`, and full crash-restart rehydration across two `ControlPlane` instances sharing one data root |
+| 44 | `tests/test_v2_8_pass1_money_custody_and_interlocks.py` | **V2.8 Pass 1** durable IBOR, durable idempotency, exact partial fills, honest custody compensation and fail-closed interlocks: a real two-boot `scripts/run_nios.py` subprocess on one `NIOS_DATA_DIR` and an ephemeral port proves `0` demo capital on a fresh boot, exact `777.77`-unit NAV survival, a surviving `BTCUSDT` position, and `idempotency_key="K-REBOOT-1"` replaying with `duplicate=True` and zero balance change; exact `Decimal` `to_micros` parity between Ring 0 and Ring 2 (`Decimal("9007199254740993")`, `Decimal("123456789012345.678901")`, `9.99999999e-07 -> 0`, no micro-minting epsilon); a 10% partial fill posting exactly `100,065,000` micros of a `1,000,650,000` lock and releasing `900,585,000` back to `available` while `sum(debits) == sum(credits)`; `OVERFILL_EXCEEDS_RESERVED_QTY` / `OVERFILL_EXCEEDS_ORDER_QTY` instead of clamping; a committed `CRYPTO_BINANCE` sweep that reaches `COMPENSATED` only after the venue-confirmed inverse posts (exact cash restoration, idempotent replay) and stays `PENDING_REVERSAL` with a `CRITICAL` `CUSTODY_REVERSAL_REQUIRED` alert when the sweeper exposes no inversion; `SWEEP_VERIFICATION_PENDING` as `409`; corrupt saga journals surfaced via `load_errors` / `corrupt_journal_detected`; fail-closed tranche latch, fail-closed margin (`0`, never `None`), and a tripped kill latch blocking the gateway (`409`), `ConnectorRuntime.place_order` (`GLOBAL_HALTED`) and all three `SmartOMS` entries |
 
 ### 3.3 Chaos / crash injection
 

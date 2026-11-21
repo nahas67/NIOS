@@ -250,6 +250,8 @@ class ConnectorRuntime:
         sweeper: Any = None,
         reference_prices: Mapping[str, float] | None = None,
         weight_budget: int = BINANCE_WEIGHT_BUDGET,
+        kill_latch: Any = None,
+        guard: Any = None,
     ) -> None:
         mode = str(connector_mode or "OFFLINE_REPLAY").strip().upper()
         if mode not in CONNECTOR_MODES:
@@ -257,6 +259,12 @@ class ConnectorRuntime:
         if mode == "LIVE_VENUE" and not allow_network:
             # Rule 3: a live mode cannot be reached without an explicit opt-in.
             raise ConnectorError("LIVE_MODE_REQUIRES_ALLOW_NETWORK", mode)
+        #: V2.8 Pass 1: the venue runtime is a real outbound order path, so it
+        #: must honour the same Tier-0 interlocks as the Ring 3 gateway.  Both
+        #: are injected by the composition root and default to ``None`` so an
+        #: isolated runtime (and every existing caller) still constructs.
+        self.kill_latch = kill_latch
+        self.guard = guard
         self.connector_mode = mode
         self.allow_network = bool(allow_network)
         self.transports: dict[str, Callable[[str, Mapping[str, Any]], Mapping[str, Any]]] = {
@@ -405,6 +413,21 @@ class ConnectorRuntime:
     ) -> dict[str, Any]:
         """Place one normalized order through the active runtime mode."""
         token = self._silo(silo)
+        # V2.8 Pass 1: fail closed *before* a driver is selected, so a halted
+        # book or a frozen silo can never reach an adapter socket.
+        latch = self.kill_latch
+        if latch is not None:
+            halted = latch.is_halted
+            if callable(halted):
+                halted = halted()
+            if bool(halted):
+                raise ConnectorError(
+                    "GLOBAL_HALTED", f"{token} dispatch refused: global kill latch HALTED"
+                )
+        if self.guard is not None and bool(self.guard.is_frozen(token)):
+            raise ConnectorError(
+                "SILO_FROZEN", f"{token} dispatch refused: silo frozen by reconciliation drift"
+            )
         stamp = int(now_ns if now_ns is not None else time.time_ns())
         with self._lock:
             self._calls += 1

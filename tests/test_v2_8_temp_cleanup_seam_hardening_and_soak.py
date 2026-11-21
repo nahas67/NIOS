@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-RELEASE = "v4.8.0-V2.8"
+RELEASE = "v4.8.1-V2.8"
 UNITS = 1_000_000
 OPERATOR = {"username": "sovereign", "password": "correct-horse-battery", "live_pin": "7314"}
 
@@ -726,22 +726,22 @@ def test_winning_crypto_close_sweeps_custody_and_compensation_conserves_value(
     assert [row["saga_id"] for row in rows] == [saga["saga_id"]]
     assert rows[0]["state"] == "COMPLETED"
 
-    # -- compensation reverses the book and records the venue transfer --------
+    # -- compensation reverses the ledger and the venue sweep -----------------
     undone = coordinator.compensate(saga["saga_id"])
-    assert undone["state"] == "COMPENSATED"
+    # V2.8 Pass 1: the split legs are Ring 0's to reverse, and the committed
+    # venue sweep is reversed only through the venue's own inverse transfer.
+    # ``COMPENSATED`` is therefore reachable *only* because the inverse posted.
+    assert undone["state"] == "COMPENSATED", undone["state"]
+    assert str(undone["reason"]).startswith("COMPENSATED:")
     detail = undone["stages"][-1]["detail"]
-    assert detail["failures"] == []
-    assert any(
-        marker.startswith("RECORDED_NOT_EXECUTED:VOID_SWEEP_TRANSFER:")
-        for marker in detail["applied"]
-    )
+    assert detail["failures"] == [], detail["failures"]
     restored = balances(ledger, CRYPTO_SILO)
     swept = int(sweep["amount_micros"])
     assert int(ledger.balance(CRYPTO_SILO, TAX_ESCROW_ACCOUNT)) == before.get(
         TAX_ESCROW_ACCOUNT, 0
     )
-    assert restored["CASH"] == before["CASH"] - swept
-    assert restored["ReserveYield"] == before.get("ReserveYield", 0) + swept
+    assert restored["CASH"] == before["CASH"]
+    assert restored["ReserveYield"] == before.get("ReserveYield", 0)
     for code in (
         "LongTermCompounder",
         "TacticalSwing",
@@ -752,8 +752,15 @@ def test_winning_crypto_close_sweeps_custody_and_compensation_conserves_value(
         assert restored[code] == before.get(code, 0), code
     assert sum(restored.values()) == sum(before.values())
     assert ledger.invariant_report()["holds"] is True
+    assert any(
+        marker.startswith("REVERSED_SWEEP_TRANSFER:")
+        for marker in undone["rollbacks"]
+    ), undone["rollbacks"]
+    assert swept > 0
 
     replay = coordinator.compensate(saga["saga_id"])
+    # A retried compensation is idempotent: still COMPENSATED, no double
+    # reversal, and the book is byte-identical to the first attempt.
     assert replay["state"] == "COMPENSATED"
     assert balances(ledger, CRYPTO_SILO) == restored
     assert ledger.invariant_report()["holds"] is True

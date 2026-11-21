@@ -780,8 +780,42 @@ def boot_one(report: Report, args: argparse.Namespace, dataroot: Path) -> dict[s
                                  {"reason": "SOAK_COMPENSATE"})
             first_state = str(first.get("saga", "state", default=""))
             first_rollbacks = len(first.get("saga", "rollbacks", default=[]) or [])
-            report.check("sagas.compensate", first.ok and first_state == "COMPENSATED",
-                         f"status={first.status} state={first_state} rollbacks={first_rollbacks}")
+            # V2.8 Pass 1: a saga that really moved custody to the venue is only
+            # ``COMPENSATED`` once the inverse sweep has actually posted; without
+            # a confirmed inversion it must stay ``PENDING_REVERSAL`` and raise a
+            # CRITICAL ``CUSTODY_REVERSAL_REQUIRED``.  Both honest outcomes are
+            # accepted here, but each has to carry its own proof.
+            rollback_markers = [
+                str(item)
+                for item in (first.get("saga", "rollbacks", default=[]) or [])
+            ]
+            custody_committed = any(
+                marker.startswith("VOID_SWEEP_TRANSFER:") for marker in rollback_markers
+            )
+            reversed_ok = any(
+                marker.startswith("REVERSED_SWEEP_TRANSFER:") for marker in rollback_markers
+            )
+            reversal_codes = {
+                str(row.get("code"))
+                for row in (session.get("/api/v2/alerts?limit=200").get("alerts") or [])
+                if isinstance(row, dict)
+            }
+            reversal_alert = "CUSTODY_REVERSAL_REQUIRED" in reversal_codes
+            if custody_committed:
+                compensated_ok = (
+                    first_state == "COMPENSATED" and reversed_ok and not reversal_alert
+                ) or (first_state == "PENDING_REVERSAL" and reversal_alert)
+            else:
+                compensated_ok = first_state == "COMPENSATED"
+            expected_state = (
+                first_state if compensated_ok
+                else ("PENDING_REVERSAL" if custody_committed else "COMPENSATED")
+            )
+            report.check("sagas.compensate", first.ok and compensated_ok,
+                         f"status={first.status} state={first_state} "
+                         f"(expected {expected_state}, custody_committed={custody_committed}, "
+                         f"reversed={reversed_ok}, reversal_alert={reversal_alert}) "
+                         f"rollbacks={first_rollbacks}")
             second = session.post(f"/api/v2/control/trades/sagas/{saga_id}/compensate",
                                   {"reason": "SOAK_COMPENSATE"})
             second_state = str(second.get("saga", "state", default=""))
@@ -890,6 +924,20 @@ def boot_one(report: Report, args: argparse.Namespace, dataroot: Path) -> dict[s
         else:
             report.check("sse.active_streams", int(found[1] or 0) == 0,
                          f"{found[0]} = {found[1]} after drain (peak observed {max(peak_streams, default=0)})")
+
+        # ---- V2.8 Pass 1: the durable IBOR baseline boot #2 must reproduce ---
+        ledger_final = session.get("/api/v2/cockpit/ledger")
+        observations["nav_micros"] = int(ledger_final.get("counts", "nav_micros", default=0) or 0)
+        observations["positions"] = dict(
+            session.get("/api/v2/cockpit/orders").get("positions") or {}
+        )
+        report.check(
+            "ibor.nav_baseline",
+            int(observations["nav_micros"]) > 0
+            and int(observations["nav_micros"]) != 20_000_000_000_000,
+            f"NAV = {observations['nav_micros']} micros, "
+            f"{len(observations['positions'])} position(s) (no 20e12 demo book)",
+        )
         return observations
     except Exception as exc:  # noqa: BLE001 - a harness fault is reported, not raised
         report.defect("boot1.harness", f"{type(exc).__name__}: {exc}")
@@ -969,6 +1017,44 @@ def boot_two(report: Report, args: argparse.Namespace, dataroot: Path,
                          f"PRAGMA integrity_check = {pragmas['integrity_check']!r}")
             report.check("wal.migrations", int(pragmas["migrations"]) > 0,
                          f"nios_schema_migrations_local rows = {pragmas['migrations']}")
+
+        # ---- V2.8 Pass 1: durable IBOR + durable idempotency --------------
+        ledger_after = session.get("/api/v2/cockpit/ledger")
+        nav_reboot = int(ledger_after.get("counts", "nav_micros", default=0) or 0)
+        expected_nav = int(observations.get("nav_micros") or 0)
+        report.check("ibor.nav_survived", nav_reboot == expected_nav,
+                     f"NAV boot #2 = {nav_reboot} micros, boot #1 = {expected_nav} micros "
+                     f"(exact rehydration, no demo seeding)")
+        report.check("ibor.no_demo_capital", nav_reboot != 20_000_000_000_000,
+                     f"NAV = {nav_reboot} micros (never the 20,000,000,000,000 demo book)")
+        expected_positions = dict(observations.get("positions") or {})
+        positions_reboot = dict(session.get("/api/v2/cockpit/orders").get("positions") or {})
+        report.check(
+            "ibor.positions_survived",
+            all(
+                str(positions_reboot.get(key, {}).get("qty_micros")) == str(record.get("qty_micros"))
+                for key, record in expected_positions.items()
+                if isinstance(record, dict)
+            )
+            and len(positions_reboot) >= len(expected_positions),
+            f"{len(positions_reboot)} position(s) on boot #2, {len(expected_positions)} on boot #1",
+        )
+        replay = session.post("/api/v2/control/orders/paper", ORDER_BODY)
+        report.check(
+            "orders.idempotent_across_restart",
+            replay.ok and bool(replay.get("duplicate")) and bool(replay.get("idempotent_replay")),
+            f"replaying {ORDER_KEY!r} after the restart -> status={replay.status} "
+            f"duplicate={replay.get('duplicate')} idempotent_replay={replay.get('idempotent_replay')}",
+        )
+        nav_after_replay = int(
+            session.get("/api/v2/cockpit/ledger").get("counts", "nav_micros", default=0) or 0
+        )
+        report.check(
+            "ibor.replay_zero_nav_change",
+            nav_after_replay == nav_reboot,
+            f"NAV {nav_reboot} -> {nav_after_replay} micros after the replay "
+            f"(delta {nav_after_replay - nav_reboot})",
+        )
 
         entries = int(session.get("/api/v2/cockpit/logbook").get("counts", "entries", default=0) or 0)
         expected = int(observations.get("logbook_entries") or 0)

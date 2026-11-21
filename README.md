@@ -162,7 +162,20 @@ premium 247.0 bps.
 
 ## Test suite
 
-**43 suites · 0 failures · 0 warnings.** V2.8 is an **operational-hardening, seam-audit and
+**44 suites · 0 failures · 0 warnings.** V2.8 Pass 1 (`v4.8.1-V2.8`) is a **durable-money,
+exact-settlement and fail-closed** release: a live boot owns a crash-safe file-backed IBOR
+(`ibor_ledger.sqlite3`, WAL + `synchronous=FULL`) instead of an in-memory book, never seeds demo
+capital, and rehydrates the exact vault balances, outbox holds and open positions on restart;
+paper-order idempotency receipts are durable, so replaying a key after a reboot is a pure receipt
+replay; `to_micros` is exact `Decimal` with `ROUND_FLOOR` in both Ring 0 and Ring 2 (no
+micro-minting epsilon, no float loss above 2^53); a partial fill settles only the exact
+proportional share and releases the unfilled remainder, while an over-fill raises instead of
+clamping; `compensate()` only reports `COMPENSATED` once the venue-confirmed inverse sweep has
+posted (un-reversed custody stays `PENDING_REVERSAL` with a `CRITICAL` `CUSTODY_REVERSAL_REQUIRED`
+alert), and compensation is refused while a sweep outcome is unverified (`409`); and an unreadable
+tranche latch, margin source or
+global halt latch fails closed across the gateway, the venue runtime and Ring 0 order entry.
+V2.8 (`v4.8.0-V2.8`) was an **operational-hardening, seam-audit and
 headless concurrency/restart soak** release: it eliminates the 1.06 GB `nios-smoke-tb-*`
 TigerBeetle temporary-directory leak with deterministic `try...finally` teardown (child process
 stopped and reaped before the bounded-retry delete, plus an `atexit` fallback), caps the
@@ -577,7 +590,7 @@ ring1_spinal/              zero-GC hot path + feed adapters
 ring2_brain/               quant/ truth/ mirofish/ cognition/
 ring3_cockpit/             gateway/ ui/openalgo_shell/
 specs/                     TLA+ models: KillSwitch, OrderLifecycle, Outbox, Reconciliation
-tests/                     43 headless backend suites
+tests/                     44 headless backend suites
 scripts/run_nios.py        smoke test + unified server
 scripts/headless_backend_soak.py  concurrency / idempotency / crash-restart soak
 scripts/nios_port_check.py free-port resolver (--scan 8000 8010)

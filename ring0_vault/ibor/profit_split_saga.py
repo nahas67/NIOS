@@ -322,19 +322,45 @@ class ProfitSplitSagaCoordinator:
 
     # -- persistence ------------------------------------------------------
     def _load(self) -> None:
+        #: V2.8 Pass 1: a journal failure used to be an invisible ``return`` that
+        #: presented a corrupt saga journal as a clean slate.  ``load_errors``
+        #: and ``last_load_error`` make that state observable instead.
+        self.load_errors: int = 0
+        self.last_load_error: str | None = None
+        self.corrupt_journal_detected: bool = False
         try:
             state = self.journal.load()
-        except Exception:  # pragma: no cover - a broken journal is a clean slate
+        except Exception as exc:  # pragma: no cover - a broken journal is not "clean"
+            self.load_errors += 1
+            self.last_load_error = f"{type(exc).__name__}: {exc}"[:400]
+            self.corrupt_journal_detected = True
             return
         rows = state.get(SAGA_JOURNAL_KEY) if isinstance(state, Mapping) else None
+        if rows is not None and not isinstance(rows, (list, tuple)):
+            self.load_errors += 1
+            self.last_load_error = (
+                f"SAGA_JOURNAL_NOT_A_SEQUENCE: {type(rows).__name__}"
+            )
+            self.corrupt_journal_detected = True
+            return
         if not isinstance(rows, (list, tuple)):
             return
         for row in rows:
             if not isinstance(row, Mapping):
+                self.load_errors += 1
+                self.last_load_error = (
+                    f"SAGA_ROW_NOT_A_MAPPING: {type(row).__name__}"
+                )
+                self.corrupt_journal_detected = True
                 continue
             try:
                 record = TradeCloseSaga.from_dict(row)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as exc:
+                self.load_errors += 1
+                self.last_load_error = (
+                    f"SAGA_ROW_UNDESERIALIZABLE: {type(exc).__name__}: {exc}"
+                )[:400]
+                self.corrupt_journal_detected = True
                 continue
             if not record.saga_id:
                 continue
@@ -488,6 +514,11 @@ class ProfitSplitSagaCoordinator:
                 "journal_backed": True,
                 "persist_errors": int(self.persist_errors),
                 "last_persist_error": self.last_persist_error,
+                "load_errors": int(getattr(self, "load_errors", 0)),
+                "last_load_error": getattr(self, "last_load_error", None),
+                "corrupt_journal_detected": bool(
+                    getattr(self, "corrupt_journal_detected", False)
+                ),
                 "max_records": int(self.max_records),
                 "crypto_sweeper_attached": self.sweeper is not None,
                 "quota_engine_attached": self.quota_engine is not None,
@@ -1157,8 +1188,18 @@ class ProfitSplitSagaCoordinator:
                 raise KeyError(f"unknown saga {saga_id!r}")
             if record.state == "COMPENSATED":
                 return record.to_dict()
+            # V2.8 Pass 1: the venue may or may not have swept.  Reversing the
+            # splits while a physical custody move is unverified books a
+            # compensation the venue can still contradict; the operator must
+            # resolve the sweep outcome first.
+            if record.state == "PENDING_SWEEP_VERIFICATION":
+                raise ValueError(
+                    "SWEEP_VERIFICATION_PENDING: resolve venue sweep outcome "
+                    "before compensating"
+                )
             applied: list[str] = []
             failures: list[str] = []
+            custody_pending: list[str] = []
             reversed_splits: set[str] = {
                 marker.split(":", 1)[1]
                 for marker in record.rollbacks
@@ -1180,6 +1221,13 @@ class ProfitSplitSagaCoordinator:
                 marker.split(":", 1)[1]
                 for marker in record.rollbacks
                 if marker.startswith("REVERSED_SWEEP_FUNDING:") and ":" in marker
+            }
+            # V2.8 Pass 1: a venue sweep that was genuinely reversed is marked so
+            # a retried compensation never sends the inverse sweep twice.
+            reversed_sweeps: set[str] = {
+                marker.split(":", 1)[1]
+                for marker in record.rollbacks
+                if marker.startswith("REVERSED_SWEEP_TRANSFER:") and ":" in marker
             }
             for marker in reversed(list(record.rollbacks)):
                 if marker.startswith("REVOKE_QUOTA:") and self.quota_engine is not None:
@@ -1235,28 +1283,121 @@ class ProfitSplitSagaCoordinator:
                     else:
                         failures.append(f"LEDGER_REVERSAL_FAILED:{marker}:{detail}")
                 elif marker.startswith("VOID_SWEEP_TRANSFER:"):
-                    applied.append(f"RECORDED_NOT_EXECUTED:{marker}")
+                    # V2.8 Pass 1: "recorded, not executed" was a lie.  A committed
+                    # venue sweep is custody that has left the silo; stamping
+                    # COMPENSATED without an inverse sweep told the operator the
+                    # money was back when it was still at the venue.
+                    parts = marker.split(":")
+                    sweep_token = ":".join(parts[1:3]) if len(parts) > 2 else marker
+                    if sweep_token in reversed_sweeps:
+                        applied.append(f"ALREADY_REVERSED:{marker}")
+                        continue
+                    ok, detail = self._reverse_venue_sweep(record, parts, stamp)
+                    if ok:
+                        record.rollbacks.append(
+                            f"REVERSED_SWEEP_TRANSFER:{sweep_token}"
+                        )
+                        reversed_sweeps.add(sweep_token)
+                        applied.append(f"CUSTODY_REVERSED:{marker}:{detail}")
+                    else:
+                        failures.append(f"CUSTODY_REVERSAL_PENDING:{sweep_token}")
+                        custody_pending.append(f"{marker}:{detail}")
                 elif marker.startswith("REVERSED_"):
                     applied.append(f"ALREADY_REVERSED:{marker}")
                 else:
                     applied.append(f"RECORDED:{marker}")
             partial = bool(failures)
-            record.state = "COMPENSATION_PARTIAL" if partial else "COMPENSATED"
-            record.reason = (
-                f"COMPENSATION_PARTIAL:{reason}" if partial else f"COMPENSATED:{reason}"
-            )
+            if custody_pending:
+                # Never claim COMPENSATED: the venue custody move is un-reversed.
+                record.state = "PENDING_REVERSAL"
+                record.reason = f"CUSTODY_REVERSAL_REQUIRED:{reason}"
+                self._raise_custody_reversal_alert(record, custody_pending)
+            else:
+                record.state = "COMPENSATION_PARTIAL" if partial else "COMPENSATED"
+                record.reason = (
+                    f"COMPENSATION_PARTIAL:{reason}" if partial else f"COMPENSATED:{reason}"
+                )
             record.checkpoint(
                 "COMPLETED",
-                "COMPENSATION_PARTIAL" if partial else "COMPENSATED",
+                record.state,
                 now_ns=stamp,
                 detail={
                     "applied": applied,
                     "failures": failures,
+                    "custody_pending": custody_pending,
                     "reason": str(reason),
                 },
             )
             self._persist()
             return record.to_dict()
+
+    # -- honest custody reversal ------------------------------------------
+    def _reverse_venue_sweep(
+        self, record: TradeCloseSaga, parts: list[str], stamp: int
+    ) -> tuple[bool, str]:
+        """Attempt a venue-mediated inverse sweep, only on explicit confirmation.
+
+        Ring 0 can reverse a *ledger* leg unilaterally; it cannot reverse a
+        physical custody move without the venue saying so.  This therefore
+        requires the injected sweeper to expose ``reverse_sweep(...)`` **and** to
+        confirm execution.  Anything else is reported as pending.
+        """
+        sweeper = self.sweeper
+        reverse = getattr(sweeper, "reverse_sweep", None)
+        if not callable(reverse):
+            return False, "NO_VENUE_REVERSAL_CAPABILITY"
+        sweep_id = parts[1] if len(parts) > 1 else ""
+        transfer_id = parts[2] if len(parts) > 2 else ""
+        try:
+            result = reverse(
+                sweep_id=sweep_id,
+                transfer_id=transfer_id,
+                reason="COMPENSATION",
+                now_ns=stamp,
+            )
+        except TypeError:
+            try:
+                result = reverse(sweep_id, transfer_id)
+            except Exception as exc:  # noqa: BLE001 - reported, never raised
+                return False, f"VENUE_REVERSAL_FAILED:{type(exc).__name__}:{exc}"[:300]
+        except Exception as exc:  # noqa: BLE001 - reported, never raised
+            return False, f"VENUE_REVERSAL_FAILED:{type(exc).__name__}:{exc}"[:300]
+        if isinstance(result, Mapping):
+            confirmed = bool(
+                result.get("executed")
+                or result.get("confirmed")
+                or result.get("reversed")
+            )
+        else:
+            confirmed = result is True
+        return (True, "VENUE_CONFIRMED") if confirmed else (False, "VENUE_NOT_CONFIRMED")
+
+    def _raise_custody_reversal_alert(
+        self, record: TradeCloseSaga, pending: list[str]
+    ) -> None:
+        """Raise ``CUSTODY_REVERSAL_REQUIRED`` (CRITICAL) without ever recursing."""
+        center = self.alert_center
+        raise_alert = getattr(center, "raise_alert", None)
+        if not callable(raise_alert):
+            return
+        try:
+            raise_alert(
+                code="CUSTODY_REVERSAL_REQUIRED",
+                severity="CRITICAL",
+                source="ring0.profit_split_saga",
+                message=(
+                    "a committed venue sweep could not be reversed; the saga is "
+                    "PENDING_REVERSAL and custody is still at the venue"
+                ),
+                detail={
+                    "saga_id": str(record.saga_id),
+                    "silo": str(record.silo),
+                    "state": str(record.state),
+                    "pending": list(pending),
+                },
+            )
+        except Exception:  # noqa: BLE001 - an alert must never recurse into a failure
+            return
 
     # -- ledger reversal primitives ---------------------------------------
     def _reverse_split_legs(

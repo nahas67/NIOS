@@ -30,6 +30,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
 
 __all__ = [
@@ -43,42 +44,61 @@ __all__ = [
 #: conversion below is byte-for-byte the same arithmetic ``ring0_vault`` applies.
 MICROS_PER_UNIT: int = 1_000_000
 
-#: The Ring 0 epsilon.  ``to_micros`` adds it *before* flooring so a value that is
-#: mathematically integral cannot be lost to a binary-float representation error
-#: one ULP below the integer (``1.0000005 * 1e6`` is ``1000000.4999999999``).
-_MICROS_EPSILON: float = 1e-9
-
 #: ``sec_009``/``u128``: the largest amount the ledger can hold, in micros.
 MICROS_MAX: int = (1 << 128) - 1
 
 
-def to_micros(value: float) -> int:
+def to_micros(value: Any) -> int:
     """``units -> integer micros``, bit-for-bit identical to Ring 0.
 
     ``ring0_vault.ibor.ledger_outbox.to_micros`` is the single source of truth
-    for this conversion, and its rule is **floor with an epsilon**, not half-up:
+    for this conversion, but Ring 2 may not import Ring 0 (air gap), so this is
+    a deliberately duplicated copy of the exact same rule.  ``V2.8 Pass 1``
+    removed the pre-floor ``1e-9`` epsilon from *both* copies: that epsilon
+    minted a micro-unit for sub-micro amounts (``9.99999999e-07`` became ``1``),
+    which meant a Ring 2 bar price could create value the silo did not own.
 
-    .. code-block:: python
+    The rule is now exact ``decimal.Decimal`` arithmetic with ``ROUND_FLOOR``:
 
-        int(math.floor(number * MICROS_PER_UNIT + 1e-9))
+    * ``bool`` is rejected (``int`` subclass, never an amount);
+    * ``int`` is scaled with no rounding;
+    * ``Decimal`` never passes through ``float``;
+    * ``str`` is parsed as an exact decimal;
+    * ``float`` goes through ``Decimal(str(value))`` -- the shortest round-trip
+      representation -- so ``0.1`` is exactly ``100_000`` and
+      ``1.0000005`` is exactly ``1_000_000``.
 
-    Rounding a debit *up* would mint a micro-unit of value the silo does not own,
-    which is why the rule floors.  A Ring 2 copy that half-upped instead disagreed
-    with the ledger at every half-micro boundary (``0.0000025`` became ``3`` here
-    and ``2`` there), so a bar price and the resulting fill could differ by one
-    micro.  This function therefore mirrors the ledger rule exactly and refuses
-    anything the ledger refuses: a non-finite value, a negative value, and a
-    magnitude above the 128-bit ceiling.
+    Flooring is deliberate: rounding a debit up would mint value.  This function
+    therefore mirrors the ledger rule exactly and refuses anything the ledger
+    refuses: a boolean, a non-finite value, a negative value, and a magnitude
+    above the 128-bit ceiling.
     """
     if isinstance(value, bool):
         raise ValueError("a boolean is not a money amount")
     if isinstance(value, int):
         micros = int(value) * MICROS_PER_UNIT
     else:
-        number = float(value)
-        if not math.isfinite(number):
+        if isinstance(value, Decimal):
+            number = value
+        elif isinstance(value, str):
+            try:
+                number = Decimal(value.strip())
+            except (InvalidOperation, ValueError) as exc:
+                raise ValueError(f"value {value!r} is not a decimal number") from exc
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"value must be finite, got {value!r}")
+            number = Decimal(str(value))
+        else:
+            try:
+                number = Decimal(str(value))
+            except (InvalidOperation, ValueError) as exc:
+                raise ValueError(f"value {value!r} is not convertible") from exc
+        if not number.is_finite():
             raise ValueError(f"value must be finite, got {value!r}")
-        micros = int(math.floor(number * MICROS_PER_UNIT + _MICROS_EPSILON))
+        if number < 0:
+            raise ValueError(f"value must be non-negative, got {value!r}")
+        micros = int((number * MICROS_PER_UNIT).to_integral_value(rounding=ROUND_FLOOR))
     if micros < 0:
         raise ValueError(f"value must be non-negative, got {value!r}")
     if micros > MICROS_MAX:
