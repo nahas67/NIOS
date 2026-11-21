@@ -162,7 +162,15 @@ premium 247.0 bps.
 
 ## Test suite
 
-**42 suites · 0 failures · 0 warnings.** V2.7 is a **surgical backend repair** of 33 audited
+**43 suites · 0 failures · 0 warnings.** V2.8 is an **operational-hardening, seam-audit and
+headless concurrency/restart soak** release: it eliminates the 1.06 GB `nios-smoke-tb-*`
+TigerBeetle temporary-directory leak with deterministic `try...finally` teardown (child process
+stopped and reaped before the bounded-retry delete, plus an `atexit` fallback), caps the
+buffered `/api/v2/mcp/call` CSRF body at 64 KiB with a `413 PAYLOAD_TOO_LARGE` and fails closed
+on malformed JSON, proves `ProfitSplitSagaCoordinator` double-entry conservation and idempotent
+compensation across crypto sweeps and virtual-margin-quota closes, normalizes the
+`hy4-flash-free` live URL (`/v1` never double-appends `/chat/completions`) and ships
+`scripts/headless_backend_soak.py` (Suite 43). V2.7 is a **surgical backend repair** of 33 audited
 defects on top of the pure headless V2.6 backend. It closes the unauthenticated MCP JSON-RPC
 surface, replaces the `BaseHTTPMiddleware` CSRF hook with a pure ASGI guard, moves the
 live-login pre-flight behind authentication, makes `NiosRuntimeSettings` a real
@@ -569,8 +577,9 @@ ring1_spinal/              zero-GC hot path + feed adapters
 ring2_brain/               quant/ truth/ mirofish/ cognition/
 ring3_cockpit/             gateway/ ui/openalgo_shell/
 specs/                     TLA+ models: KillSwitch, OrderLifecycle, Outbox, Reconciliation
-tests/                     42 headless backend suites
+tests/                     43 headless backend suites
 scripts/run_nios.py        smoke test + unified server
+scripts/headless_backend_soak.py  concurrency / idempotency / crash-restart soak
 scripts/nios_port_check.py free-port resolver (--scan 8000 8010)
 scripts/preflight_golive.py 23-gate go-live readiness certificate (--strict / --fast)
 scripts/tune_os_performance.py  OS/socket low-latency audit (--check/--apply/--json)

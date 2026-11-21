@@ -37,7 +37,11 @@ __all__ = [
     "DEFAULT_PORT",
     "PORT_SCAN_START",
     "PORT_SCAN_END",
+    "STATE_ARTEFACT_NAMES",
+    "STATE_ARTEFACT_SUFFIXES",
+    "boot_clean_slate",
     "build_runtime",
+    "durable_state_dir",
     "fastapi_app",
     "live_url",
     "main",
@@ -46,25 +50,29 @@ __all__ = [
     "run_role",
     "run_smoke",
     "run_server",
+    "state_candidates",
+    "workspace_has_state",
 ]
 
-# ``tempfile`` costs ~16 ms of module import (it pulls ``shutil``, ``random``,
-# ``bz2``, ``lzma`` and ``weakref`` with it) and is only ever needed once a
-# runtime is actually being built.  A ``--port``/``--help`` invocation, or any
-# module that merely imports this launcher, must not pay for it: ``main()``
-# parses arguments from a deferred ``argparse`` and every scratch directory
-# comes from this getter.
-_TEMPFILE: Any = None
+# ``core.temp_cleanup`` is the single owner of every scratch directory this
+# launcher mints: it registers each one for ``atexit`` reclamation and deletes
+# them with a Windows-safe, bounded-retry ``remove_tree`` (a plain ``rmtree``
+# leaves a 1.06 GB TigerBeetle data file behind whenever a handle is still
+# open).  It is imported through this getter because ``tempfile``/``shutil``
+# cost ~16 ms and are only needed once a runtime is actually being built: a
+# ``--port``/``--help`` invocation, or any module that merely imports this
+# launcher, must not pay for them.
+_TEMP_CLEANUP: Any = None
 
 
-def _tempfile():
-    """The ``tempfile`` module, imported the first time a scratch dir is needed."""
-    global _TEMPFILE
-    if _TEMPFILE is None:
-        import tempfile
+def _temp_cleanup():
+    """The ``core.temp_cleanup`` module, imported on first scratch use."""
+    global _TEMP_CLEANUP
+    if _TEMP_CLEANUP is None:
+        from core import temp_cleanup
 
-        _TEMPFILE = tempfile
-    return _TEMPFILE
+        _TEMP_CLEANUP = temp_cleanup
+    return _TEMP_CLEANUP
 
 
 DEFAULT_HOST = "0.0.0.0"
@@ -116,6 +124,150 @@ def live_url(host: str, port: int) -> str:
     return f"http://{display}:{int(port)}"
 
 
+# ---------------------------------------------------------------------------
+# Boot decision: fresh install vs restart over persisted state
+# ---------------------------------------------------------------------------
+
+#: Exact filenames that prove a directory already holds durable NIOS state.
+#: ``nios_workstation_journal.json`` is the atomic state journal and
+#: ``ibor.sqlite3`` / ``ring0_ledger.sqlite3`` are the two IBOR store names; the
+#: two ``.duckdb`` files are what the first boot leaves inside a workspace
+#: (``features/feature_lake.duckdb`` and ``quarantine/quarantine.duckdb``).
+STATE_ARTEFACT_NAMES = frozenset(
+    {
+        "nios_workstation_journal.json",
+        "ibor.sqlite3",
+        "ring0_ledger.sqlite3",
+        "feature_lake.duckdb",
+        "quarantine.duckdb",
+    }
+)
+
+#: Suffixes of the same artefacts.  The working-memory WAL is
+#: ``nios_workstation_journal.json.wal.sqlite3``, so it is covered here.
+STATE_ARTEFACT_SUFFIXES = (".sqlite3", ".sqlite", ".duckdb")
+
+#: Directories are never followed deeper than this: every NIOS writer nests its
+#: store at most one level in (``<root>/features/<db>``), so a deeper walk only
+#: buys boot latency on a workspace that also holds an unrelated cache.
+STATE_SCAN_DEPTH = 2
+
+#: Entries inspected before the scan gives up.  Giving up reports state (i.e.
+#: "do not wipe"): a bounded scan must never be the reason a populated
+#: workspace loses its journal.  ``--clean-slate`` is the operator's override.
+STATE_SCAN_LIMIT = 400
+
+
+def workspace_has_state(path: str | Path | None) -> bool:
+    """Whether ``path`` already contains durable NIOS state.
+
+    ``True`` means this is a **restart** over a populated directory, so the
+    launch must rehydrate (``clean_slate=False``).  ``False`` means the
+    directory is absent, empty, or holds only non-state files -- a genuinely
+    fresh workspace, which is the only case that may be wiped at boot.
+
+    The scan is pure, stdlib-only and never raises: ``--help`` and ``--port``
+    never reach it, and a boot that hits an unreadable directory treats it as
+    populated rather than silently destroying its contents.
+    """
+
+    if path is None:
+        return False
+    try:
+        root = Path(path)
+    except (TypeError, ValueError):  # pragma: no cover - exotic input
+        return False
+    if not root.is_dir():
+        # An absent directory has no state yet; a file is not a workspace.
+        return False
+    inspected = 0
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _exc: None):
+            try:
+                depth = len(Path(dirpath).relative_to(root).parts)
+            except ValueError:  # pragma: no cover - symlink escaping the root
+                dirnames[:] = []
+                continue
+            if depth >= STATE_SCAN_DEPTH:
+                dirnames[:] = []
+            for name in filenames:
+                inspected += 1
+                if inspected > STATE_SCAN_LIMIT:
+                    return True
+                lowered = name.lower()
+                if (
+                    lowered in STATE_ARTEFACT_NAMES
+                    or lowered.endswith(STATE_ARTEFACT_SUFFIXES)
+                ):
+                    return True
+    except OSError:  # pragma: no cover - unreadable tree: never wipe
+        return True
+    return False
+
+
+def durable_state_dir() -> Path:
+    """Directory holding the journal + working-memory WAL this launch reads.
+
+    Ring 0's :func:`~ring0_vault.ibor.state_journal.journal_path` is the single
+    authority for this resolution (``$NIOS_JOURNAL_PATH``, then
+    ``$NIOS_DATA_DIR``, then ``<repo>/data``); it is imported here so the
+    launcher can never drift from it.  The directory is *not* created: an
+    absent one means "no state yet".
+    """
+
+    try:
+        from ring0_vault.ibor.state_journal import journal_path
+
+        return Path(journal_path()).expanduser().parent
+    except Exception:  # pragma: no cover - Ring 0 is always importable in prod
+        return ROOT / "data"
+
+
+def state_candidates(workspace: str | Path | None = None) -> tuple[Path, ...]:
+    """Every directory whose contents decide this launch's clean-slate answer.
+
+    A ``--workspace`` launch writes scratch state (bus, feature lake,
+    quarantine) into that directory, while the durable journal + working-memory
+    WAL resolve to :func:`durable_state_dir` -- which on the default
+    (temp-workspace) launch is the *only* thing that survives a restart.  Both
+    are therefore checked, newest first, with duplicates collapsed.
+    """
+
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    raw: list[Any] = [] if workspace is None else [workspace]
+    raw.append(durable_state_dir())
+    for item in raw:
+        try:
+            resolved = Path(item).expanduser()
+        except (TypeError, ValueError):  # pragma: no cover - exotic input
+            continue
+        key = os.path.normcase(os.path.abspath(str(resolved)))
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(resolved)
+    return tuple(candidates)
+
+
+def boot_clean_slate(
+    workspace: str | Path | None = None, *, force: bool | None = None
+) -> bool:
+    """Whether this boot must wipe (``True``) or rehydrate (``False``).
+
+    ``force`` is the operator override: ``True`` from ``--clean-slate`` (a real
+    factory wipe) or ``False`` to pin a rehydrating boot.  ``None`` -- the
+    default -- wipes **only** when no candidate directory holds NIOS state, so
+    a restart can never destroy the persisted working memory it was supposed to
+    restore.
+    """
+
+    if force is not None:
+        return bool(force)
+    return not any(workspace_has_state(item) for item in state_candidates(workspace))
+
+
+
 def build_runtime(
     workspace: str | Path | None = None,
     *,
@@ -129,13 +281,17 @@ def build_runtime(
     OFF until the operator funds capital and presses PLAY.  Tests and the
     ``--smoke-test`` pre-flight keep the historical demo-seeded runtime
     (``clean_slate=False``) so all 278 pre-existing assertions stay valid.
+
+    A minted (``workspace is None``) scratch directory is registered with
+    :mod:`core.temp_cleanup`, so a caller that never deletes it -- or a process
+    that dies before its ``finally`` -- still gets it reclaimed at exit.
     """
     from core.orchestrator import NIOSCoreOrchestrator
 
     resolved = (
         Path(workspace)
         if workspace is not None
-        else Path(_tempfile().mkdtemp(prefix="nios-runtime-"))
+        else _temp_cleanup().mint_temp_dir("nios-runtime-")
     )
     return NIOSCoreOrchestrator(
         workspace=resolved,
@@ -174,6 +330,10 @@ def install_scratch_operator_vault() -> Path:
     credential exists, so the smoke test and the go-live certificate must hold
     a real session.  They mint one in an isolated vault instead of demanding
     (or bypassing) the operator's own two factors.
+
+    The vault directory is minted through :mod:`core.temp_cleanup`, so it is
+    reclaimed even if the caller forgets: it holds a SQLite credential store
+    that an abandoned run would otherwise leak into ``%TEMP%``.
     """
     import os
 
@@ -181,10 +341,57 @@ def install_scratch_operator_vault() -> Path:
         reset_operator_auth_singleton,
     )
 
-    root = Path(_tempfile().mkdtemp(prefix="nios-script-operator-"))
+    root = _temp_cleanup().mint_temp_dir("nios-script-operator-")
     os.environ["NIOS_OPERATOR_AUTH_DIR"] = str(root)
     reset_operator_auth_singleton()
     return root
+
+
+def _discard_scratch(path: "str | Path") -> bool:
+    """Delete a scratch path and forget it only when the delete landed.
+
+    A directory that something still holds open stays registered, so
+    ``cleanup_registered`` -- the module's ``atexit`` hook -- gets another
+    bounded attempt at interpreter exit instead of the leak going silent.
+    Never raises.
+    """
+
+    cleanup = _temp_cleanup()
+    try:
+        target = Path(path)
+    except (TypeError, ValueError):  # pragma: no cover - exotic input
+        return False
+    if cleanup.remove_tree(target):
+        cleanup.unregister(target)
+        return True
+    return False
+
+
+def _release_replica_handles(provisioner: Any, directory: Path) -> None:
+    """Stop a TigerBeetle child whose replica lives inside ``directory``.
+
+    Windows cannot unlink a data file that a live ``tigerbeetle start`` child
+    still holds open, and the smoke scratch replica is ~1.06 GB of it.  The
+    manager's :meth:`TigerBeetleReplicaManager.stop` is the existing
+    terminate -> ``wait(timeout)`` -> kill path; it is called only when the
+    manager's replica path is *inside* this directory, so a live daemon the
+    runtime owns elsewhere is never disturbed.  Never raises.
+    """
+
+    replica = getattr(provisioner, "replica", None)
+    if replica is None:
+        return
+    try:
+        managed = Path(getattr(replica, "replica_path", ""))
+        owned = managed.parent == Path(directory)
+    except (TypeError, ValueError, OSError):  # pragma: no cover - exotic path
+        return
+    stop = getattr(replica, "stop", None)
+    if owned and callable(stop):
+        try:
+            stop()
+        except Exception:  # pragma: no cover - best effort teardown
+            pass
 
 
 def operator_session_headers(
@@ -292,12 +499,20 @@ def run_smoke(
     table = _HealthTable()
     runtime = None
     operator_vault: Path | None = None
+    #: The runtime workspace scratch dir, set only when *this* call minted it.
+    runtime_scratch: Path | None = None
     try:
         # V1.8: the control plane authenticates every mutation once an
         # operator exists, so the smoke run mints a temporary one in an
         # isolated vault instead of touching the real credential.
         operator_vault = install_scratch_operator_vault()
         started = time.perf_counter()
+        if workspace is None:
+            # Own the workspace explicitly so the finally below can delete it
+            # on both the success and the failure path; a caller-supplied
+            # workspace is the caller's and is never touched.
+            runtime_scratch = _temp_cleanup().mint_temp_dir("nios-runtime-")
+            workspace = runtime_scratch
         runtime = build_runtime(workspace)
         boot_ms = (time.perf_counter() - started) * 1e3
         # ---- Ring 0: Sovereign Vault -----------------------------------
@@ -404,21 +619,31 @@ def run_smoke(
             from ring0_vault.ibor.tb_pg_provisioner import TigerBeetlePG16Provisioner
 
             provisioner = runtime.tb_pg_provisioner or TigerBeetlePG16Provisioner()
-            formatted = provisioner.format_temporary_replica(
-                Path(_tempfile().mkdtemp(prefix="nios-smoke-tb-"))
-            )
-            status = provisioner.status()
-            assert status["tigerbeetle"]["found"], status["tigerbeetle"]
-            assert status["tigerbeetle"]["version"] == "0.17.9", status["tigerbeetle"]
-            schema = status["postgres"]["schema"]
-            assert schema["valid"], schema
-            assert len(schema["tables"]) == 12, schema["tables"]
-            assert formatted.formatted and Path(formatted.path).exists(), formatted
-            return (
-                f"TigerBeetle {status['tigerbeetle']['version']} "
-                f"({'emulated' if formatted.emulated else 'live'}), "
-                f"PG16 {len(schema['tables'])} tables / {schema['checks']} checks"
-            )
+            # The formatted replica is a ~1.06 GB TigerBeetle data file, so the
+            # scratch dir is owned here and deleted on both paths -- after the
+            # child process (and therefore the OS file handle) is gone.
+            cleanup = _temp_cleanup()
+            scratch = cleanup.mint_temp_dir("nios-smoke-tb-")
+            try:
+                formatted = provisioner.format_temporary_replica(scratch)
+                status = provisioner.status()
+                assert status["tigerbeetle"]["found"], status["tigerbeetle"]
+                assert status["tigerbeetle"]["version"] == "0.17.9", status["tigerbeetle"]
+                schema = status["postgres"]["schema"]
+                assert schema["valid"], schema
+                assert len(schema["tables"]) == 12, schema["tables"]
+                assert formatted.formatted and Path(formatted.path).exists(), formatted
+                return (
+                    f"TigerBeetle {status['tigerbeetle']['version']} "
+                    f"({'emulated' if formatted.emulated else 'live'}), "
+                    f"PG16 {len(schema['tables'])} tables / {schema['checks']} checks"
+                )
+            finally:
+                # Order matters on Windows: stop the child, wait for it to
+                # exit, and only then delete a directory whose 1 GB data file
+                # it may still have mapped.
+                _release_replica_handles(provisioner, scratch)
+                _discard_scratch(scratch)
 
         table.check("Phase 2 TigerBeetle replica + PG16 DDL", backend_provisioning)
 
@@ -573,20 +798,30 @@ def run_smoke(
             from core.schemas import VaultName
             from ring0_vault.ibor.ledger_outbox import IBORLedger, LedgerStore
 
-            recovery_dir = _tempfile().mkdtemp(prefix="nios-smoke-recovery-")
-            path = os.path.join(recovery_dir, "ledger.sqlite3")
-            store = LedgerStore(path, probe=False)
-            ledger = IBORLedger(store, silos=["CRYPTO_BINANCE"])
-            ledger.open_silo("CRYPTO_BINANCE", funding_micros=1_000_000_000)
-            ledger.fund_vault("CRYPTO_BINANCE", VaultName.SPINAL_SCALPER, 100_000_000)
-            ledger.flush()
-            report = audit_recovery(path, silos=("CRYPTO_BINANCE",))
-            assert report.passed, report.to_dict()
-            assert report.invariant_holds, "double-entry invariant broken after recovery"
-            return (
-                f"recovered ledger balanced={report.balanced} "
-                f"invariant={report.invariant_holds}"
-            )
+            cleanup = _temp_cleanup()
+            recovery_dir = cleanup.mint_temp_dir("nios-smoke-recovery-")
+            try:
+                path = os.path.join(recovery_dir, "ledger.sqlite3")
+                store = LedgerStore(path, probe=False)
+                try:
+                    ledger = IBORLedger(store, silos=["CRYPTO_BINANCE"])
+                    ledger.open_silo("CRYPTO_BINANCE", funding_micros=1_000_000_000)
+                    ledger.fund_vault(
+                        "CRYPTO_BINANCE", VaultName.SPINAL_SCALPER, 100_000_000
+                    )
+                    ledger.flush()
+                    report = audit_recovery(path, silos=("CRYPTO_BINANCE",))
+                finally:
+                    # Release the WAL handle before the directory is unlinked.
+                    store.close()
+                assert report.passed, report.to_dict()
+                assert report.invariant_holds, "double-entry invariant broken after recovery"
+                return (
+                    f"recovered ledger balanced={report.balanced} "
+                    f"invariant={report.invariant_holds}"
+                )
+            finally:
+                _discard_scratch(recovery_dir)
 
         def phase3_multisilo_feed() -> str:
             from ring2_brain.truth.live_public_feeds import MultiSiloFeedConnector
@@ -619,49 +854,63 @@ def run_smoke(
                 TestnetExecutionBridge,
             )
 
-            sandbox_dir = _tempfile().mkdtemp(prefix="nios-smoke-testnet-")
-            store = LedgerStore(os.path.join(sandbox_dir, "ledger.sqlite3"), probe=False)
-            ledger = IBORLedger(store, silos=["CRYPTO_BINANCE"])
-            ledger.open_silo("CRYPTO_BINANCE", funding_micros=10_000_000_000)
-            ledger.fund_vault("CRYPTO_BINANCE", VaultName.SPINAL_SCALPER, 5_000_000_000)
-            outbox = CrashAtomicOutbox(ledger)
-            bridge = TestnetExecutionBridge(outbox, ledger, allow_network=False)
+            cleanup = _temp_cleanup()
+            sandbox_dir = cleanup.mint_temp_dir("nios-smoke-testnet-")
             try:
-                receipt = bridge.dispatch(
-                    "CRYPTO_BINANCE",
-                    "binance",
-                    UnsignedProposal(
-                        proposal_id="smoke-sandbox",
-                        strategy_id="smoke",
-                        silo="CRYPTO_BINANCE",
-                        vault=VaultName.SPINAL_SCALPER,
-                        symbol="BTCUSDT",
-                        side="BUY",
-                        qty=0.01,
-                        limit_price=100.0,
-                        expected_gross_bps=12.0,
-                        spread_bps=1.0,
-                        grounding_hash="a" * 64,
-                    ),
-                    sandbox=True,
+                store = LedgerStore(
+                    os.path.join(sandbox_dir, "ledger.sqlite3"), probe=False
                 )
-                bridge_state = bridge.status()
+                try:
+                    ledger = IBORLedger(store, silos=["CRYPTO_BINANCE"])
+                    ledger.open_silo("CRYPTO_BINANCE", funding_micros=10_000_000_000)
+                    ledger.fund_vault(
+                        "CRYPTO_BINANCE", VaultName.SPINAL_SCALPER, 5_000_000_000
+                    )
+                    outbox = CrashAtomicOutbox(ledger)
+                    bridge = TestnetExecutionBridge(
+                        outbox, ledger, allow_network=False
+                    )
+                    try:
+                        receipt = bridge.dispatch(
+                            "CRYPTO_BINANCE",
+                            "binance",
+                            UnsignedProposal(
+                                proposal_id="smoke-sandbox",
+                                strategy_id="smoke",
+                                silo="CRYPTO_BINANCE",
+                                vault=VaultName.SPINAL_SCALPER,
+                                symbol="BTCUSDT",
+                                side="BUY",
+                                qty=0.01,
+                                limit_price=100.0,
+                                expected_gross_bps=12.0,
+                                spread_bps=1.0,
+                                grounding_hash="a" * 64,
+                            ),
+                            sandbox=True,
+                        )
+                        bridge_state = bridge.status()
+                    finally:
+                        bridge.close()
+                finally:
+                    # Release the sandbox WAL handle before the unlink pass.
+                    store.close()
+                assert len(SANDBOX_VENUE_SPECS) == 12, len(SANDBOX_VENUE_SPECS)
+                assert bridge_state["write_only_credentials"] is True
+                body = receipt.to_dict()
+                assert body["sandbox"] is True, body
+                assert body["write_only"] is True, body
+                assert body["raw_secret_returned"] is False, body
+                vault = vault_key_status()
+                assert vault["verifier_ring_read_only"] is True
+                assert vault["raw_secrets_exposed"] is False
+                assert int(vault["key_version"]) >= 1, vault["key_version"]
+                return (
+                    f"{len(SANDBOX_VENUE_SPECS)} sandbox venues write-only, "
+                    f"key v{vault['key_version']}, outbox {body['outbox_state']}"
+                )
             finally:
-                bridge.close()
-            assert len(SANDBOX_VENUE_SPECS) == 12, len(SANDBOX_VENUE_SPECS)
-            assert bridge_state["write_only_credentials"] is True
-            body = receipt.to_dict()
-            assert body["sandbox"] is True, body
-            assert body["write_only"] is True, body
-            assert body["raw_secret_returned"] is False, body
-            vault = vault_key_status()
-            assert vault["verifier_ring_read_only"] is True
-            assert vault["raw_secrets_exposed"] is False
-            assert int(vault["key_version"]) >= 1, vault["key_version"]
-            return (
-                f"{len(SANDBOX_VENUE_SPECS)} sandbox venues write-only, "
-                f"key v{vault['key_version']}, outbox {body['outbox_state']}"
-            )
+                _discard_scratch(sandbox_dir)
 
         def observability_metrics() -> str:
             prometheus = client.get("/metrics")
@@ -769,14 +1018,17 @@ def run_smoke(
         if runtime is not None:
             runtime.close()
         if operator_vault is not None:
-            import shutil
-
             from ring0_vault.silos.key_vault.operator_auth import (
                 reset_operator_auth_singleton,
             )
 
+            # Drop the vault's own SQLite handle before unlinking the dir.
             reset_operator_auth_singleton()
-            shutil.rmtree(operator_vault, ignore_errors=True)
+            _discard_scratch(operator_vault)
+        if runtime_scratch is not None:
+            # ``runtime.close()`` above released every SQLite / DuckDB / SHM
+            # handle inside the workspace, so this is a plain unlink pass.
+            _discard_scratch(runtime_scratch)
 
     print(table.render())
     print(
@@ -805,6 +1057,7 @@ def run_server(
     port: int | None = None,
     workspace: str | Path | None = None,
     allow_port_fallback: bool = True,
+    clean_slate: bool | None = None,
 ) -> int:
     import uvicorn
 
@@ -813,9 +1066,22 @@ def run_server(
     if resolved != requested:
         print(f"[NIOS] port {requested} is busy -> auto-selected {resolved}")
     print(f"[NIOS] live cockpit: {live_url(host, resolved)}")
+    # V2.8: a restart must rehydrate.  ``clean_slate`` used to be hard-coded
+    # ``True`` here, so every boot ran ``reset_to_clean_slate()`` and wiped the
+    # ``nios.working.bars`` WAL namespace the previous run had persisted.  The
+    # wipe is now decided from the filesystem: only a genuinely fresh
+    # workspace (no journal / sqlite / duckdb artefact anywhere it will read)
+    # is cleaned, and ``--clean-slate`` keeps the explicit factory reset.
+    wipe = boot_clean_slate(workspace, force=clean_slate)
+    print(
+        "[NIOS] boot state: "
+        f"{'CLEAN SLATE (fresh workspace)' if wipe else 'REHYDRATE (existing state)'} "
+        f"[{', '.join(str(item) for item in state_candidates(workspace))}]"
+    )
     sys.stdout.flush()
 
-    runtime = build_runtime(workspace, clean_slate=True)
+    runtime = build_runtime(workspace, clean_slate=wipe)
+
     try:
         app = fastapi_app(runtime)
         uvicorn.run(app, host=host, port=resolved, log_level="info")
@@ -824,7 +1090,12 @@ def run_server(
     return 0
 
 
-def run_role(role: str, *, workspace: str | Path | None = None) -> int:
+def run_role(
+    role: str,
+    *,
+    workspace: str | Path | None = None,
+    clean_slate: bool | None = None,
+) -> int:
     """Boot one ring process for the docker-compose topology and idle."""
     runtime = build_runtime(workspace)
     token = str(role).strip().lower()
@@ -878,7 +1149,9 @@ def run_role(role: str, *, workspace: str | Path | None = None) -> int:
                 port=requested,
                 workspace=workspace,
                 allow_port_fallback=not bool(env_port),
+                clean_slate=clean_slate,
             )
+
         else:
             raise SystemExit(f"unknown role {role!r}")
         sys.stdout.flush()
@@ -901,6 +1174,7 @@ def run_multiprocess(
     feed_mode: str = "PAPER_AUTOPILOT",
     seconds: float | None = None,
     allow_port_fallback: bool = True,
+    clean_slate: bool | None = None,
 ) -> int:
     """Boot the four rings as four physically separate OS worker processes.
 
@@ -941,6 +1215,7 @@ def run_multiprocess(
             port=port,
             workspace=getattr(supervisor, "workspace", workspace),
             allow_port_fallback=allow_port_fallback,
+            clean_slate=clean_slate,
         )
     finally:
         supervisor.stop()
@@ -972,6 +1247,17 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--workspace", default=None)
+    parser.add_argument(
+        "--clean-slate",
+        action="store_true",
+        dest="clean_slate",
+        help=(
+            "force a factory wipe of the durable workspace state (journal + working-memory "
+            "WAL) at boot; without it a boot wipes only when the workspace/journal "
+            "directory holds no NIOS state, so a restart rehydrates instead"
+        ),
+    )
+
     parser.add_argument(
         "--multiprocess",
         action="store_true",
@@ -1029,8 +1315,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.smoke_test:
         return run_smoke(host=args.host, port=requested, workspace=args.workspace)
+    # ``store_true`` cannot express "auto", so an absent ``--clean-slate`` is
+    # passed as ``None``: the boot site then decides from the filesystem.
+    force_clean = True if args.clean_slate else None
     if args.role:
-        return run_role(args.role, workspace=args.workspace)
+        return run_role(
+            args.role, workspace=args.workspace, clean_slate=force_clean
+        )
     if args.multiprocess:
         try:
             return run_multiprocess(
@@ -1041,6 +1332,7 @@ def main(argv: list[str] | None = None) -> int:
                 feed_mode=args.feed_mode,
                 seconds=args.seconds,
                 allow_port_fallback=not forced,
+                clean_slate=force_clean,
             )
         except PortUnavailable as exc:
             print(f"[NIOS] FATAL: {exc}", file=sys.stderr)
@@ -1051,6 +1343,7 @@ def main(argv: list[str] | None = None) -> int:
             port=requested,
             workspace=args.workspace,
             allow_port_fallback=not forced,
+            clean_slate=force_clean,
         )
     except PortUnavailable as exc:
         print(f"[NIOS] FATAL: {exc}", file=sys.stderr)

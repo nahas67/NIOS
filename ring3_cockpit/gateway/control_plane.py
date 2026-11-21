@@ -9016,6 +9016,11 @@ class ControlPlane(V21ControlPlaneMixin):
                 "cockpit": STREAM_RING3_COCKPIT,
                 "fps": 60,
             },
+            # V2.8: the live SSE reader count.  It sits next to the topic map so
+            # a client can prove the hub leaked nothing: every reader that
+            # disconnects releases its slot in ``typed_stream``'s ``finally``,
+            # so this returns to ``0`` once the last consumer is gone.
+            "active_streams": self.active_streams(),
         }
         for key, value in (telemetry or {}).items():
             payload.setdefault(str(key), value)
@@ -9892,6 +9897,25 @@ class ControlPlane(V21ControlPlaneMixin):
         }
         return self._envelope(payload)
 
+    def active_streams(self) -> int:
+        """Open readers on the typed stream hub (``0`` when all are gone).
+
+        The counter is owned by :meth:`typed_stream` (``/api/v2/stream``): it
+        increments under ``_stream_lock`` before the first frame and decrements
+        in its ``finally``, so a disconnect can never leak a slot.  Reading it
+        through the same lock keeps the published telemetry exact -- never a
+        partially applied increment -- and the ``max(0, ...)`` floor makes a
+        leaked double-release impossible to observe as a negative count.
+        ``ControlPlane.stream`` (the legacy cockpit hub) has never kept this
+        counter and still does not, so a cockpit-only reader leaves it at 0.
+        """
+
+        lock = getattr(self, "_stream_lock", None)
+        if lock is None:  # pragma: no cover - only a half-built control plane
+            return max(0, int(getattr(self, "_active_streams", 0) or 0))
+        with lock:
+            return max(0, int(getattr(self, "_active_streams", 0) or 0))
+
     async def typed_stream(
         self,
         *,
@@ -10695,6 +10719,9 @@ def create_app(control: ControlPlane, *, static_dir: str | Path | None = None) -
             ),
             "feed_mode": feed.get("feed_mode"),
             "ring_processes": control.ring_processes(),
+            # V2.8: real SSE reader count, published so an operator (or a test)
+            # can assert the hub drained to ``0`` after the last unsubscribe.
+            "active_streams": control.active_streams(),
             **telemetry_fields(
                 control,
                 request=request,

@@ -1539,6 +1539,21 @@ class NIOSCoreOrchestrator:
             except Exception:  # pragma: no cover - already released
                 pass
             self._working_memory_store = None
+        # V2.8: when no workspace was supplied at construction this object minted
+        # its own ``nios-e2e-*`` directory, so it owns it.  Every SQLite /
+        # DuckDB / NATS / SHM handle inside has just been released, which is why
+        # the delete belongs here and not in ``__init__``: on Windows an open
+        # handle leaves the tree behind.  Imported lazily so the runtime import
+        # graph (and the air-gap contract in ``sec_011``) is unchanged, and
+        # guarded so ``close()`` keeps its never-raise / idempotent contract.
+        if self._owns_workspace:
+            try:
+                from core.temp_cleanup import remove_tree, unregister
+
+                remove_tree(self.workspace)
+                unregister(self.workspace)
+            except Exception:  # pragma: no cover - cleanup must never raise
+                pass
 
     def __enter__(self) -> "NIOSCoreOrchestrator":
         return self

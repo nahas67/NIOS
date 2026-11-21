@@ -40,7 +40,8 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Callable, Iterable, Mapping, MutableMapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -50,7 +51,7 @@ from core.llm_api_config import (
     load_llm_api_config,
     mask_api_key,
 )
-from core.llm_model_policy import ALLOWED_MODEL, coerce_model
+from core.llm_model_policy import ALLOWED_MODEL, MODEL_NOT_ALLOWED, coerce_model
 from core.os_tuning import LOW_LATENCY_SOCKET_OPTIONS
 
 __all__ = [
@@ -77,9 +78,11 @@ __all__ = [
     "TokenBudgetLedger",
     "default_provider_specs",
     "extract_completion_text",
+    "normalize_base_url",
     "parse_instinct_response",
     "probe_llm_endpoints",
     "reasoning_budget_tokens",
+    "strip_json_fences",
 ]
 
 HARD_TIMEOUT_MS = 250.0
@@ -219,27 +222,77 @@ def _message_text(message: Any) -> str:
     return reasoning
 
 
+#: Markdown code-fence delimiter.
+_FENCE_MARKER = "```"
+#: Language hints a fenced JSON answer may carry on its opening fence line.
+_FENCE_JSON_HINTS = frozenset({"", "json", "json5", "jsonl", "js", "javascript"})
+
+
+def strip_json_fences(text: str) -> str:
+    """Remove a Markdown code fence that wraps an *entire* reply.
+
+    ``hy4-flash-free`` routinely answers inside a fenced block such as
+    ```` ```json { ... } ``` ````.  The fence is removed only when it spans the
+    whole payload, so a reply that merely *contains* a fenced example -- or that
+    carries no fence at all -- is returned byte-for-byte unchanged.  Both the
+    completion extractor and the instinct parser run their payload through this
+    helper so the two can never disagree about what the model actually said.
+    """
+    raw = str(text or "")
+    stripped = raw.strip()
+    if not stripped.startswith(_FENCE_MARKER):
+        return raw
+    closing = stripped.rfind(_FENCE_MARKER)
+    if closing <= 0:
+        return raw
+    body = stripped[len(_FENCE_MARKER) : closing]
+    head, newline, rest = body.partition("\n")
+    if not newline:
+        body = body.strip()
+        hint, space, tail = body.partition(" ")
+        if space and hint.strip().lower() in _FENCE_JSON_HINTS:
+            return tail.strip() or raw
+        return body or raw
+    if head.strip().lower() not in _FENCE_JSON_HINTS:
+        return raw
+    return rest.strip()
+
+
 def extract_completion_text(payload: Mapping[str, Any]) -> str:
     """Extract usable reply text from an OpenAI-compatible chat response body.
 
     ``hy4-flash-free`` may place the answer in ``choices[0].message.content`` OR
     ``choices[0].message.reasoning_content``, each either a plain string or a
     list of ``{"type": "text", "text": ...}`` blocks.  Content wins when non
-    empty; reasoning / legacy ``text`` fields are the fallback.  The result is
-    a single string so JSON extraction and
-    :class:`~ring2_brain.truth.grounding_gate.NumericalGroundingVerifier` keep
-    their usual contract.
+    empty; ``reasoning_content`` / ``reasoning`` / legacy ``text`` fields are
+    the fallback, including the case where the endpoint echoes an empty
+    ``content`` string alongside a populated reasoning field.  A reply that is
+    wrapped in a Markdown fence is unwrapped by :func:`strip_json_fences`.
+
+    A malformed or unexpected payload never raises: the transport must degrade
+    to "the model said nothing" (and let the switchboard demote on its own
+    terms) rather than crash a probe thread with an ``AttributeError``.
     """
-    if not isinstance(payload, Mapping):
+    try:
+        if not isinstance(payload, Mapping):
+            return ""
+        choices = payload.get("choices") or []
+        text = ""
+        if choices and isinstance(choices[0], Mapping):
+            first = choices[0]
+            text = _message_text(first.get("message"))
+            if not text.strip():
+                text = _coerce_text_blocks(first.get("text"))
+        else:
+            text = _coerce_text_blocks(payload.get("content") or payload.get("response"))
+        if not text.strip():
+            # Last resort: a top-level reasoning field on a non-chat payload.
+            text = _coerce_text_blocks(
+                payload.get("reasoning_content") or payload.get("reasoning")
+            )
+        return strip_json_fences(text)
+    except Exception:  # noqa: BLE001 - a parser never raises at the transport edge
         return ""
-    choices = payload.get("choices") or []
-    if choices and isinstance(choices[0], Mapping):
-        first = choices[0]
-        text = _message_text(first.get("message"))
-        if text:
-            return text
-        return _coerce_text_blocks(first.get("text"))
-    return _coerce_text_blocks(payload.get("content") or payload.get("response"))
 
 
 def reasoning_budget_tokens(effort: str | None) -> int:
@@ -1080,7 +1133,11 @@ class LLMHttp2TransportPool:
                 }
                 if spec.system == 2:
                     body["reasoning_effort"] = effort
-                return "POST", f"{live_base}{OPENAI_CHAT_PATH}", headers, body
+                # Shared normaliser: a base URL that already ends in
+                # ``/chat/completions`` is the completion endpoint verbatim, so
+                # the path can never be appended twice.
+                completion_url = normalize_base_url(live_base)[1]
+                return "POST", completion_url, headers, body
         if spec.kind == "ollama":
             url = f"{spec.base_url}/api/generate"
             body: dict[str, Any] = {
@@ -1106,7 +1163,14 @@ class LLMHttp2TransportPool:
             }
             return "POST", url, headers, body
         # OpenAI-compatible: Gemini, Groq, DeepSeek, OpenRouter.
-        url = f"{spec.base_url}{OPENAI_CHAT_PATH}"
+        #
+        # ``normalize_base_url`` is the shared normaliser the live branch above and
+        # ``probe_llm_endpoints`` already use, so an operator who pastes
+        # ``.../v1``, ``.../v1/`` or ``.../v1/chat/completions`` reaches exactly one
+        # ``/chat/completions``.  Appending the path blindly doubled it for the
+        # third spelling (``.../chat/completions/chat/completions``), which meant the
+        # same endpoint URL 404'd in paper mode while working live.
+        url = normalize_base_url(spec.base_url)[1] or f"{spec.base_url}{OPENAI_CHAT_PATH}"
         if key:
             headers["authorization"] = f"Bearer {key}"
         body = {
@@ -1387,7 +1451,15 @@ class LLMHttp2TransportPool:
                 max_tokens=128,
                 temperature=0.0,
             )
-            return parse_instinct_response(completion.text)
+            # Pass the raw body so an empty ``content`` with a populated
+            # ``reasoning_content`` still parses, and the dispatched model id so
+            # a reply served by any other model is rejected instead of becoming
+            # a lease (live mode always dispatches ``hy4-flash-free``).
+            return parse_instinct_response(
+                completion.text,
+                raw=completion.raw,
+                expected_model=_dispatch_model(spec),
+            )
 
         return _probe
 
@@ -1482,22 +1554,86 @@ def _instinct_prompt(context: Any) -> str:
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
-def parse_instinct_response(text: str) -> dict[str, Any]:
+def _reported_model(model: Any, raw: Mapping[str, Any] | None) -> str:
+    """The model id a reply claims to have been served by (``""`` if unknown).
+
+    An explicitly supplied id wins; otherwise the OpenAI-compatible payload's
+    ``model`` field is used.  :func:`_enforce_instinct_model` then compares it
+    with the id that was actually dispatched, so a live turn must be served by
+    ``hy4-flash-free`` while an offline/paper turn keeps its declared model (see
+    :func:`_dispatch_model`).
+    """
+    token = str(model or "").strip()
+    if token:
+        return token
+    if isinstance(raw, Mapping):
+        return str(raw.get("model") or "").strip()
+    return ""
+
+
+def _enforce_instinct_model(model: Any, expected_model: str = ALLOWED_MODEL) -> None:
+    """Raise the existing protocol error when a reply names a foreign model.
+
+    ``ProviderUnavailable`` is the error this module already uses for a reply
+    that cannot be trusted ("a malformed reply is a protocol failure"), so the
+    switchboard demotes the provider through its usual failure / fallback path
+    instead of minting a Ring 1 lease from a model that was never authorised to
+    serve it.  The stable ``MODEL_NOT_ALLOWED`` code is attached to the exception
+    for callers that branch on it.
+    """
+    token = str(model or "").strip()
+    expected = str(expected_model or "").strip() or ALLOWED_MODEL
+    if not token or token == expected:
+        return
+    error = ProviderUnavailable(
+        f"{MODEL_NOT_ALLOWED}: instinct reply was served by {token!r}; "
+        f"this turn was dispatched to {expected!r}"
+    )
+    setattr(error, "code", MODEL_NOT_ALLOWED)
+    raise error
+
+
+def parse_instinct_response(
+    text: str,
+    *,
+    model: str | None = None,
+    raw: Mapping[str, Any] | None = None,
+    expected_model: str = ALLOWED_MODEL,
+) -> dict[str, Any]:
     """Parse an LLM instinct reply into the switchboard's mapping contract.
 
-    A malformed reply is a protocol failure and raises, which demotes the
-    provider rather than silently inventing a lease.
+    ``text`` may be empty when the endpoint put the whole answer in
+    ``reasoning_content``: ``raw`` (the OpenAI-compatible body) is then read
+    through :func:`extract_completion_text`, so an empty ``content`` no longer
+    becomes an "empty instinct response" failure.  Fenced JSON
+    (```` ```json ... ``` ````) is unwrapped by :func:`strip_json_fences` before
+    parsing.
+
+    ``expected_model`` is the id the transport actually dispatched (live mode
+    always dispatches ``hy4-flash-free``).  A reply whose reported model -- via
+    the ``model`` argument, the payload's ``model`` field, or a ``model`` key
+    inside the JSON answer -- differs from it is rejected.  A malformed reply is
+    a protocol failure and raises, which demotes the provider rather than
+    silently inventing a lease; a foreign model raises the same
+    :class:`ProviderUnavailable` carrying the stable ``MODEL_NOT_ALLOWED`` code.
     """
-    raw = str(text or "").strip()
-    if not raw:
+    body = str(text or "").strip()
+    if not body and isinstance(raw, Mapping):
+        body = extract_completion_text(raw).strip()
+    _enforce_instinct_model(_reported_model(model, raw), expected_model)
+    if not body:
         raise ProviderUnavailable("empty instinct response")
-    candidate = raw
-    if "```" in candidate:
-        blocks = candidate.split("```")
-        candidate = max(blocks, key=len).strip()
+    candidate = strip_json_fences(body)
+    payload: Any = None
     try:
         payload = json.loads(candidate)
-        if isinstance(payload, Mapping) and payload.get("mode"):
+    except (ValueError, TypeError):
+        payload = None
+    if isinstance(payload, Mapping):
+        # A reply that carries its own ``model`` field is checked too: a lease
+        # must never be minted from a foreign model's answer.
+        _enforce_instinct_model(payload.get("model"), expected_model)
+        if payload.get("mode"):
             return {
                 "mode": payload["mode"],
                 "target_bps": float(payload.get("target_bps", 0.0)),
@@ -1505,12 +1641,10 @@ def parse_instinct_response(text: str) -> dict[str, Any]:
                 "confidence": float(payload.get("confidence", 0.5)),
                 "rationale": str(payload.get("rationale", "")),
             }
-    except (ValueError, TypeError):
-        pass
-    mode_match = _MODE_PATTERN.search(raw)
+    mode_match = _MODE_PATTERN.search(body)
     if not mode_match:
-        raise ProviderUnavailable(f"unparseable instinct response: {raw[:120]!r}")
-    numbers = [float(value) for value in _NUMBER_PATTERN.findall(raw)]
+        raise ProviderUnavailable(f"unparseable instinct response: {body[:120]!r}")
+    numbers = [float(value) for value in _NUMBER_PATTERN.findall(body)]
     target = numbers[0] if numbers else 0.0
     stop = numbers[1] if len(numbers) > 1 else 0.0
     return {
@@ -1518,7 +1652,7 @@ def parse_instinct_response(text: str) -> dict[str, Any]:
         "target_bps": target,
         "stop_bps": stop,
         "confidence": 0.5,
-        "rationale": raw[:240],
+        "rationale": body[:240],
     }
 
 
@@ -1552,6 +1686,58 @@ OPENAI_MODELS_PATH = "/models"
 
 #: OpenAI-compatible chat-completion path (``POST {base_url}/chat/completions``).
 OPENAI_CHAT_PATH = "/chat/completions"
+
+#: Terminal path segments that identify an endpoint rather than a root.
+_COMPLETION_SUFFIXES: tuple[str, ...] = ("/chat/completions",)
+_MODELS_SUFFIX = "/models"
+
+
+def normalize_base_url(base_url: str) -> tuple[str, str, str]:
+    """Split an operator base URL into ``(root, completion, models)``.
+
+    The operator may paste any of these into the key file / ``NIOS_LLM_BASE_URL``:
+
+    =========================================  ==========================================
+    input                                      completion endpoint
+    =========================================  ==========================================
+    ``https://gw/v1``                          ``https://gw/v1/chat/completions``
+    ``https://gw/v1/``                         ``https://gw/v1/chat/completions``
+    ``https://gw/v1/chat/completions``         ``https://gw/v1/chat/completions``
+    ``https://gw/v1/chat/completions/``        ``https://gw/v1/chat/completions``
+    ``https://gw/v1/models``                   ``https://gw/v1/chat/completions``
+    ``https://gw``                             ``https://gw/chat/completions``
+    =========================================  ==========================================
+
+    The root is the base URL with a known terminal endpoint suffix stripped and
+    trailing slashes removed; ``models`` is the root plus ``/models`` appended
+    exactly once.  Scheme, host and a provider-specific trailing segment that is
+    *not* one of the known suffixes (``.../v1beta/openai``, ``.../api/v1``) are
+    preserved verbatim, as are any query string and fragment.  The same helper
+    serves :meth:`LLMHttp2TransportPool._prepare` and
+    :func:`probe_llm_endpoints`, so the live dispatch URL and the probe URL can
+    never drift apart.
+    """
+    raw = str(base_url or "").strip()
+    if not raw:
+        return "", "", ""
+    parts = urlsplit(raw)
+    path = parts.path.rstrip("/")
+    lower = path.lower()
+    for suffix in _COMPLETION_SUFFIXES:
+        if lower.endswith(suffix):
+            path = path[: -len(suffix)].rstrip("/")
+            break
+    else:
+        if lower.endswith(_MODELS_SUFFIX):
+            path = path[: -len(_MODELS_SUFFIX)].rstrip("/")
+
+    def _build(new_path: str) -> str:
+        return urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+
+    completion_path = f"{path}{OPENAI_CHAT_PATH}" if path else OPENAI_CHAT_PATH
+    models_path = f"{path}{OPENAI_MODELS_PATH}" if path else OPENAI_MODELS_PATH
+    return _build(path), _build(completion_path), _build(models_path)
+
 
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
 
@@ -1715,7 +1901,7 @@ def probe_llm_endpoints(
         provider1 in {"ollama", "local", "deterministic-local"} or _is_local_url(base1)
     )
     if openai_live1:
-        url1 = base1 + OPENAI_MODELS_PATH
+        url1 = normalize_base_url(base1)[2]
     elif ollama_style and base1:
         url1 = base1 + OLLAMA_TAGS_PATH
     else:
@@ -1732,7 +1918,7 @@ def probe_llm_endpoints(
     probe2: dict[str, Any] | None = None
     if base2:
         if openai_live2:
-            url2 = base2 + OPENAI_MODELS_PATH
+            url2 = normalize_base_url(base2)[2]
         else:
             url2 = base2 + (OLLAMA_TAGS_PATH if _is_local_url(base2) else "")
         probe2 = _probe_one(fetch, url2, hard_timeout_ms=cap, clock=clock)
@@ -1794,6 +1980,18 @@ def probe_llm_endpoints(
     # latency, and (when live config is loaded) a write-only key marker.
     report["model"] = ALLOWED_MODEL
     report["latency_ms"] = float(probe1["latency_ms"])
+    if openai_live1:
+        # A live operator base URL may be pasted as ``.../v1``, ``.../v1/`` or
+        # ``.../v1/chat/completions``; publish the single normalised pair that
+        # ``_prepare`` will actually use so the cockpit and the probe can never
+        # disagree about where a live turn is sent.
+        root1, completion1, models1 = normalize_base_url(base1)
+        report["normalized"] = {
+            "base_url": base1,
+            "root_url": root1,
+            "completion_url": completion1,
+            "models_url": models1,
+        }
     if token_usage is not None:
         report["token_usage"] = dict(token_usage)
     if cfg is not None:

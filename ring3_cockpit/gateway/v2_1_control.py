@@ -36,9 +36,10 @@ import importlib
 import inspect
 import math
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from fastapi import Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -66,11 +67,14 @@ __all__ = [
     "CSRF_EXEMPT_PATHS",
     "CSRF_EXEMPT_PREFIXES",
     "CSRF_HEADER",
+    "MCP_CALL_BODY_LIMIT",
     "MCP_CALL_PATH",
     "MCP_KILLSWITCH_TOOL",
+    "MCP_TOOL_NAME_KEYS",
     "NiosCsrfASGIMiddleware",
     "SETTLED_SAGA_STATES",
     "V21ControlPlaneMixin",
+    "WAL_FACT_KEYS",
     "csrf_token_for",
     "register_v2_1_routes",
 ]
@@ -130,6 +134,43 @@ def csrf_token_for(session_token: str) -> str:
 MCP_CALL_PATH: str = "/api/v2/mcp/call"
 MCP_KILLSWITCH_TOOL: str = "nios_emergency_killswitch"
 
+#: ``V2.8``: hard ceiling on the body the CSRF guard will buffer to decide
+#: whether an ``/mcp/call`` request is a safety mutation.
+#:
+#: The guard has to *look* at the payload, and looking means reading it.  A
+#: request that streams more than this is refused with ``413`` before a single
+#: further frame is pulled off the socket: the guard is a CSRF gate, not a body
+#: parser, and it must never become the allocation sink a hostile client aims
+#: at.  ``64 KiB`` is far above any real tool call (the largest documented tool
+#: arguments are a few dozen keys) and far below a denial-of-service payload.
+MCP_CALL_BODY_LIMIT: int = 64 * 1024
+
+#: ``V2.8``: every key the MCP surface has ever used to name a tool.
+#:
+#: ``MCPCallRequest`` reads ``name``/``tool``; JSON-RPC adapters send ``name``
+#: inside ``params``; older cockpit builds sent ``tool_name``.  The CSRF gate
+#: reads *all* of them, top level or nested, so a caller cannot reach the kill
+#: switch through a spelling the route happens to prefer while the guard expects
+#: another.  Over-guarding an alias the route ignores costs a 403; under-guarding
+#: a real alias costs a CSRF bypass, so the wider reading is the safe one.
+MCP_TOOL_NAME_KEYS: tuple[str, ...] = ("tool", "name", "tool_name")
+
+#: ``V2.8``: the envelopes a tool name may be nested inside.
+_MCP_NESTED_KEYS: tuple[str, ...] = ("params", "arguments")
+
+
+class _BodyTooLarge(Exception):
+    """Raised the instant a buffered body crosses its ceiling.
+
+    Deliberately an exception rather than a sentinel: the overflow path has to
+    abandon the read *before* the offending frame is retained, and an exception
+    is the only way to leave :func:`_buffer_body` without building the body.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self.limit = int(limit)
+        super().__init__(f"PAYLOAD_TOO_LARGE:{self.limit}")
+
 
 def _session_cookie(header: str) -> str:
     """Extract ``nios_session`` from a raw ``Cookie`` request header."""
@@ -140,26 +181,95 @@ def _session_cookie(header: str) -> str:
     return ""
 
 
-async def _buffer_body(receive: Any) -> tuple[bytes, Any]:
-    """Drain an ASGI request body and return a ``receive`` that replays it."""
+async def _buffer_body(
+    receive: Any, *, limit: int | None = None
+) -> tuple[bytes, Any]:
+    """Drain an ASGI request body and return a ``receive`` that replays it.
+
+    Two correctness rules the guard depends on:
+
+    * **Bounded.**  ``limit`` caps the accumulated size.  The moment a frame
+      would push the total over the cap, :class:`_BodyTooLarge` is raised
+      *before* that frame is appended, so a chunked upload cannot grow the
+      buffer past the ceiling and the rest of the stream is never drained.
+    * **Replayed once, exactly.**  ``more_body=True`` frames are folded into a
+      single ``http.request`` with ``more_body`` false, so a downstream route
+      that calls ``receive()`` twice sees the whole body once and then falls
+      through to the original channel.  A body that ended in
+      ``http.disconnect`` is *not* replayed: a truncated payload dressed up as a
+      complete one is worse than the disconnect it replaces, so the disconnect
+      message is propagated verbatim instead.
+    """
     chunks: list[bytes] = []
+    buffered = 0
+    terminal: dict[str, Any] | None = None
+    ceiling = None if limit is None else max(0, int(limit))
     while True:
         message = await receive()
         if message.get("type") == "http.disconnect":  # pragma: no cover
+            terminal = message
             break
-        chunks.append(message.get("body", b"") or b"")
+        chunk = message.get("body", b"") or b""
+        buffered += len(chunk)
+        if ceiling is not None and buffered > ceiling:
+            # Do not retain the frame that broke the ceiling, and do not ask for
+            # another one: the request is refused from here.
+            raise _BodyTooLarge(ceiling)
+        chunks.append(chunk)
         if not message.get("more_body", False):
             break
     body = b"".join(chunks)
-    state = {"replayed": False}
+    replayed = [False]
 
     async def _replay() -> dict[str, Any]:
-        if not state["replayed"]:
-            state["replayed"] = True
+        if not replayed[0]:
+            replayed[0] = True
+            if terminal is not None:
+                return terminal
             return {"type": "http.request", "body": body, "more_body": False}
         return await receive()
 
     return body, _replay
+
+
+def _mcp_tool_names(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """Every tool name a JSON object could be naming (top level or nested)."""
+    names: list[str] = []
+    for key in MCP_TOOL_NAME_KEYS:
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            names.append(value.strip())
+    for key in _MCP_NESTED_KEYS:
+        nested = payload.get(key)
+        if isinstance(nested, Mapping):
+            for inner in MCP_TOOL_NAME_KEYS:
+                value = nested.get(inner)
+                if isinstance(value, str) and value.strip():
+                    names.append(value.strip())
+    return tuple(names)
+
+
+def _mcp_call_is_guarded(body: bytes) -> bool:
+    """Does this ``/mcp/call`` body have to clear the CSRF gate?
+
+    Fail closed.  Only a body that *parses* as a JSON object and names a tool
+    that is not the emergency kill switch may ride the read-only exemption; a
+    body that is empty, not JSON, or JSON that is not an object is guarded, so
+    a malformed payload can never be the thing that skips the token check.  The
+    route still sees the original bytes -- a valid CSRF header forwards them
+    unchanged and the route answers with its own 4xx.
+    """
+    try:
+        payload = json_codec.loads(body)
+    except (ValueError, TypeError, RecursionError):
+        # ``RecursionError`` is the one malformed payload the stdlib scanner
+        # signals with a non-``ValueError``: ~30k nested brackets fit inside the
+        # 64 KiB ceiling.  It must land on the guarded side, not escape the gate
+        # as a 500.
+        return True
+    if not isinstance(payload, Mapping):
+        return True
+    return MCP_KILLSWITCH_TOOL in _mcp_tool_names(payload)
 
 
 class NiosCsrfASGIMiddleware:
@@ -188,13 +298,21 @@ class NiosCsrfASGIMiddleware:
         }
         method = (scope.get("method") or "GET").upper()
         path = scope.get("path") or ""
-        if (
-            method in CSRF_SAFE_METHODS
-            or not path.startswith("/api/v2/")
-            or (headers.get("x-nios-session") or "").strip()
-        ):
-            # Safe verbs, non-API paths and the header transport (which a
-            # cross-site form post cannot produce) are not CSRF vectors.
+        if method in CSRF_SAFE_METHODS:
+            # ``V2.8``: the zero-overhead fast path, and it must stay first.
+            # A safe verb returns here *before* any ``receive()`` call, so the
+            # event streams -- ``GET /api/v2/stream``,
+            # ``GET /api/v2/cockpit/stream`` and ``GET /api/v2/mcp/sse`` -- and
+            # every other read cross this middleware with the ASGI channels
+            # untouched: no body buffer, no replay wrapper, no extra hop between
+            # the generator and the socket.  Adding a single ``receive()`` ahead
+            # of this branch would introduce exactly the SSE stall the pure-ASGI
+            # rewrite exists to remove.
+            await self.app(scope, receive, send)
+            return
+        if not path.startswith("/api/v2/") or (headers.get("x-nios-session") or "").strip():
+            # Non-API paths, and the header transport (which a cross-site form
+            # post cannot produce), are not CSRF vectors.
             await self.app(scope, receive, send)
             return
 
@@ -209,9 +327,23 @@ class NiosCsrfASGIMiddleware:
         )
         if path == MCP_CALL_PATH:
             # ``/mcp/call`` is exempt for reads, but the body decides whether
-            # this particular call is a safety mutation.  Buffer and replay.
-            body, receive = await _buffer_body(receive)
-            guarded = MCP_KILLSWITCH_TOOL in body.decode("utf-8", "replace")
+            # this particular call is a safety mutation.  Buffer (bounded) and
+            # replay.  The buffered bytes replace ``receive`` for everything
+            # downstream, including the malformed-body forward below.
+            try:
+                body, receive = await _buffer_body(receive, limit=MCP_CALL_BODY_LIMIT)
+            except _BodyTooLarge:
+                # Refused at the ceiling, never forwarded: the route must not see
+                # a request this guard could not inspect.
+                await JSONResponse(
+                    status_code=413,
+                    content={
+                        "detail": "PAYLOAD_TOO_LARGE",
+                        "limit": MCP_CALL_BODY_LIMIT,
+                    },
+                )(scope, receive, send)
+                return
+            guarded = _mcp_call_is_guarded(body)
 
         if not guarded:
             await self.app(scope, receive, send)
@@ -254,6 +386,65 @@ def _iso_utc(ns: int | None) -> str | None:
 #: the close was rolled back, so its realized net must never enter the curve.
 #: ``IN_PROGRESS``/``RECOVERED_INCOMPLETE``/``PENDING_*`` are not terminal.
 SETTLED_SAGA_STATES: frozenset[str] = frozenset({"COMPLETED", "LOSS_RECORDED"})
+
+#: ``V2.8``: the durability facts ``GET /api/v2/settings`` publishes under ``wal``.
+#:
+#: Exactly the four an operator needs to answer "is this journal durable and
+#: complete?": the answered journal mode, the answered synchronous level, the
+#: ``PRAGMA integrity_check`` verdict and the number of applied migration rows.
+WAL_FACT_KEYS: tuple[str, ...] = (
+    "journal_mode",
+    "synchronous",
+    "integrity_check",
+    "migrations",
+)
+
+#: SQLite's documented ``PRAGMA synchronous`` answers (0..3).
+_SYNCHRONOUS_LABELS: dict[int, str] = {0: "OFF", 1: "NORMAL", 2: "FULL", 3: "EXTRA"}
+
+
+def _wal_journal_mode(value: Any) -> str | None:
+    """Normalise a ``PRAGMA journal_mode`` answer to its lower-case token."""
+    token = str(value or "").strip().lower()
+    return token or None
+
+
+def _wal_synchronous(value: Any) -> str | None:
+    """Normalise ``PRAGMA synchronous``.
+
+    SQLite answers the *level* (``0``..``3``) on read-back, so a raw ``2`` is
+    republished as ``FULL``: the endpoint's contract should not change type
+    depending on whether the store answered before or after its first open.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        level = int(value)
+        return _SYNCHRONOUS_LABELS.get(level, str(level))
+    token = str(value or "").strip().upper()
+    if token.isdigit():
+        return _SYNCHRONOUS_LABELS.get(int(token), token)
+    return token or None
+
+
+def _wal_integrity(value: Any) -> str | None:
+    """The ``PRAGMA integrity_check`` verdict verbatim (``ok`` on a healthy file)."""
+    token = str(value or "").strip()
+    return token or None
+
+
+def _wal_migration_count(value: Any) -> int | None:
+    """Migration **rows**: the store reports versions, an operator reads a count."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return len(value)
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):  # pragma: no cover - an unreadable ledger
+        return None
 
 
 def _performance_identities(*values: Any) -> set[str]:
@@ -351,7 +542,14 @@ class TradeCloseRequest(BaseModel):
     side: str = Field(default="SELL", max_length=8)
     mission_id: str = Field(default="", max_length=64)
     tranche_id: str = Field(default="", max_length=64)
-    regime: str = Field(default="NEUTRAL", max_length=16)
+    #: ``V2.8``: Ring 0's ``SplitPolicy`` accepts exactly three regime labels and
+    #: raises ``ValueError`` on anything else -- *after* the statutory escrow for
+    #: the close has already been booked.  A free-form ``str`` therefore turned
+    #: ``regime="TREND"`` into an unhandled 500 on a partially booked close; the
+    #: closed set is declared here so the HTTP boundary answers 422 and nothing is
+    #: booked at all.  Values are canonical and upper-case, matching
+    #: ``core.schemas.SplitPolicy``.
+    regime: Literal["EXPANSION", "NEUTRAL", "CONTRACTION"] = "NEUTRAL"
     slippage_bps: float = Field(default=0.0, ge=-10_000.0, le=10_000.0)
     #: Optional operator-supplied idempotency token.  A replay of the same close
     #: returns the original sealed saga instead of booking the P&L twice.
@@ -411,6 +609,26 @@ class ClearFreezeRequest(BaseModel):
     silo: str = Field(..., min_length=1, max_length=32)
     note: str = Field(..., min_length=3, max_length=512)
     operator: str = Field(default="ring3.operator", max_length=128)
+
+
+#: ``V2.8``: the build lock for the **one** trade-close saga coordinator.
+#:
+#: ``profit_split_saga`` used to be a bare check-then-set: sixteen concurrent
+#: first reads all saw ``None`` and built sixteen coordinators.  Each one keeps
+#: its own in-memory record table and dedupe index, so six identical closes that
+#: carried the same ``idempotency_key`` booked independently and produced three
+#: to five distinct ``saga_id`` values instead of one.  The accessor is
+#: double-checked under this lock: the fast path stays lock-free for every read
+#: after the first, and the slow path builds exactly once.
+#:
+#: Re-entrant rather than plain: the build reads ``self.ledger``, ``self.missions``
+#: and ``self.quota_engine``, each of which is itself lazily constructed.  A plain
+#: ``Lock`` would turn any of those reachable-from-the-saga primitives into a
+#: permanent deadlock; an ``RLock`` keeps the mutual exclusion that fixes the
+#: duplicate build while a surprise re-entry merely rebuilds instead of hanging a
+#: worker thread forever.  The lock is held only while *constructing*: no I/O
+#: beyond the constructors, and no coordinator method is ever called under it.
+_SAGA_BUILD_LOCK = threading.RLock()
 
 
 class _LifecycleReconciliationAdapter:
@@ -481,8 +699,25 @@ class V21ControlPlaneMixin:
 
     @property
     def profit_split_saga(self) -> ProfitSplitSagaCoordinator:
+        """The **one** trade-close saga coordinator (``G1``).
+
+        ``V2.8``: double-checked construction under :data:`_SAGA_BUILD_LOCK`.
+        A coordinator owns the record table *and* the ``idempotency_key`` index
+        that makes a replayed close return the original sealed saga, so two
+        instances mean two bookings of the same close.  The first ``getattr`` is
+        the lock-free fast path; the second one runs inside the lock so fifteen
+        threads that lost the race return the winner's object instead of each
+        building their own.
+        """
         saga = getattr(self, "_profit_split_saga", None)
-        if saga is None:
+        if saga is not None:
+            return saga
+        with _SAGA_BUILD_LOCK:
+            # Re-check: another thread may have finished the build while this
+            # one was waiting for the lock.
+            saga = getattr(self, "_profit_split_saga", None)
+            if saga is not None:
+                return saga
             sweeper = None
             try:
                 from ring0_vault.silos.crypto_wallet_sweep import CryptoWalletSweeper
@@ -767,8 +1002,13 @@ class V21ControlPlaneMixin:
         # together and lets the next access rebuild them as a matched pair --
         # re-pointing only one would leave a saga locking reserves into a table
         # the worker never sweeps.
-        self._quota_engine = None
-        self._profit_split_saga = None
+        #
+        # ``V2.8``: dropped under the accessor's build lock, so a concurrent first
+        # read cannot pair a freshly built engine with the saga it is replacing
+        # (which would leave an orphaned coordinator holding the old table).
+        with _SAGA_BUILD_LOCK:
+            self._quota_engine = None
+            self._profit_split_saga = None
         worker = getattr(self, "_lifecycle_worker", None)
         if worker is not None:
             # A worker that is already running (and owns the scheduled task) is
@@ -876,9 +1116,62 @@ class V21ControlPlaneMixin:
     # G10: settings
     # ------------------------------------------------------------------
     def v21_settings_document(self) -> dict[str, Any]:
-        envelope = self._envelope(self.runtime_settings.status())
+        """``GET /api/v2/settings`` -- the configuration *and* durability contract.
+
+        ``V2.8``: the runtime document says what the gateway is configured to do;
+        it says nothing about how the state journal is actually written, yet the
+        operator contract for a soak or a live cutover depends on both
+        (``journal_mode=wal``, ``synchronous=FULL``, a clean ``integrity_check``
+        and a populated migration ledger).  Those facts live on the WAL store, so
+        they are derived read-only from the state journal and published under
+        ``wal`` -- ``RuntimeSettingsStore`` is untouched and every existing key
+        keeps its exact meaning and shape.
+        """
+        # Assembled *before* :meth:`_envelope` so ``payload_sha256`` covers the
+        # durability numbers too: a digest that skipped them would seal a document
+        # whose most operationally loaded integers were unhashed.
+        document = dict(self.runtime_settings.status())
+        document["wal"] = self.wal_durability_facts()
+        envelope = self._envelope(document)
         envelope["live_critical_keys"] = list(LIVE_CRITICAL_SETTINGS)
         return envelope
+
+    def wal_durability_facts(self) -> dict[str, Any]:
+        """The journal's durability pragmas, read-only and never fatal.
+
+        ``AtomicStateJournal.store_stats()`` is the public read path that answers
+        these without creating a database on a pristine install (a *read* must not
+        migrate, create or checkpoint anything).  A bare ``create_app()`` boot can
+        serve this endpoint before the journal has ever been written, and an
+        unavailable or broken store must degrade the *document*, not the route:
+        every failure path returns the same four keys with ``None`` values so a
+        consumer can still parse the shape.
+        """
+        facts: dict[str, Any] = {key: None for key in WAL_FACT_KEYS}
+        journal = getattr(self, "state_journal", None)
+        if journal is None:  # pragma: no cover - headless control plane
+            return facts
+        try:
+            stats = journal.store_stats()
+        except Exception:  # pragma: no cover - a broken journal never breaks settings
+            return facts
+        if not isinstance(stats, Mapping):
+            return facts
+        pragmas = stats.get("pragmas")
+        pragmas = pragmas if isinstance(pragmas, Mapping) else {}
+        # The recorded read-back wins over the declared value: a store that asked
+        # for a pragma the filesystem refused must be able to say so.
+        facts["journal_mode"] = _wal_journal_mode(
+            pragmas.get("journal_mode", stats.get("journal_mode"))
+        )
+        facts["synchronous"] = _wal_synchronous(
+            pragmas.get("synchronous", stats.get("synchronous"))
+        )
+        facts["integrity_check"] = _wal_integrity(
+            stats.get("integrity_check", stats.get("integrity"))
+        )
+        facts["migrations"] = _wal_migration_count(stats.get("migrations"))
+        return facts
 
     def v21_update_settings(self, request: SettingsUpdateRequest) -> dict[str, Any]:
         patch = request.patch()
@@ -1497,28 +1790,38 @@ class V21ControlPlaneMixin:
         silo = str(request.silo).strip().upper()
         if known and silo not in known:
             raise HTTPException(status_code=422, detail=f"UNKNOWN_SILO:{silo}")
-        with gateway_telemetry().measure(0, "profit_split_saga"):
-            saga = self.profit_split_saga.run_trade_close(
-                silo=silo,
-                symbol=request.symbol,
-                gross_pnl_micros=int(request.gross_pnl_micros),
-                notional_micros=int(request.notional_micros),
-                side=request.side,
-                mission_id=request.mission_id,
-                tranche_id=request.tranche_id,
-                regime=request.regime,
-                reserve_floor_pct=int(
-                    self.runtime_settings.settings.default_reserve_floor_pct
-                ),
-                tax_escrow_pct=int(
-                    self.runtime_settings.settings.default_tax_escrow_pct
-                ),
-                slippage_bps=float(request.slippage_bps),
-                # An explicit operator close quotes a *gross* P&L, so the
-                # statutory drag is escrowed inside the saga exactly once.
-                apply_statutory=True,
-                idempotency_key=str(request.idempotency_key or ""),
-            )
+        try:
+            with gateway_telemetry().measure(0, "profit_split_saga"):
+                saga = self.profit_split_saga.run_trade_close(
+                    silo=silo,
+                    symbol=request.symbol,
+                    gross_pnl_micros=int(request.gross_pnl_micros),
+                    notional_micros=int(request.notional_micros),
+                    side=request.side,
+                    mission_id=request.mission_id,
+                    tranche_id=request.tranche_id,
+                    regime=request.regime,
+                    reserve_floor_pct=int(
+                        self.runtime_settings.settings.default_reserve_floor_pct
+                    ),
+                    tax_escrow_pct=int(
+                        self.runtime_settings.settings.default_tax_escrow_pct
+                    ),
+                    slippage_bps=float(request.slippage_bps),
+                    # An explicit operator close quotes a *gross* P&L, so the
+                    # statutory drag is escrowed inside the saga exactly once.
+                    apply_statutory=True,
+                    idempotency_key=str(request.idempotency_key or ""),
+                )
+        except ValueError as exc:
+            # ``V2.8``: the request model already narrows the fields Ring 0
+            # validates, but the coordinator is still the authority on its own
+            # inputs (a policy of ``reserve_floor_pct + tax_escrow_pct > 90``, an
+            # unresolvable persisted state, ...).  Those are *caller* defects, so
+            # they are answered as a 422 in the same shape as every other
+            # boundary rejection -- never an unhandled 500 on a close that may
+            # already have booked its statutory escrow.
+            raise HTTPException(status_code=422, detail=str(exc)) from None
         # V2.3: feed the real net edge into the Ring 2 concept-drift monitor so
         # ``adwin_drift`` updates on actual closes, not on a timer.
         self.observe_drift(

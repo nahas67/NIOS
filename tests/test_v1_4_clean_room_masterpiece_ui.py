@@ -189,7 +189,7 @@ def test_v1_6_document_ships_v2_2_bundle() -> None:
     assert "nios-frontend" in text
     assert 'content="NONE"' in text
     assert "HEADLESS_API" in text
-    assert "v4.7.0-V2.7" in text
+    assert "v4.8.0-V2.8" in text
     assert "<script" not in text.lower()
     assert "/assets/" not in text
 

@@ -1,7 +1,7 @@
 """NIOS V2.7 -- Suite 42: surgical backend repair of the 33 audited defects.
 
 Real cross-module regressions (no mocks of the unit under test) for every
-repair sealed by ``v4.7.0-V2.7``:
+repair sealed by ``v4.8.0-V2.8``:
 
 * **PART 1** -- unauthenticated MCP JSON-RPC, the pure-ASGI CSRF guard, the
   pre-auth live-login DoS amplifier and live settings propagation.
@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-RELEASE = "v4.7.0-V2.7"
+RELEASE = "v4.8.0-V2.8"
 UNITS = 1_000_000
 OPERATOR = {
     "username": "sovereign",
@@ -360,7 +360,7 @@ def test_headless_surface_still_has_no_frontend():
     assert manifest["frontend"] == "NONE"
     assert manifest["javascript"] == 0
     assert manifest["release"] == RELEASE
-    assert re.search(r'content="[^"]*V2\.7"', document) is not None
+    assert re.search(rf'content="{re.escape(RELEASE)}"', document) is not None
 
     assert not (shell / "src").exists()
     assert not (shell / "dist" / "assets").exists()

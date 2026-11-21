@@ -119,6 +119,18 @@ STATUTORY_SOURCE_ACCOUNTS: tuple[str, ...] = (str(AccountCode.PNL), "CASH")
 
 _NS_PER_SECOND = 1_000_000_000
 
+#: Serialises the *merge* half of :meth:`ProfitSplitSagaCoordinator._persist`.
+#:
+#: ``AtomicStateJournal.update`` replaces one section wholesale inside its own
+#: ``BEGIN IMMEDIATE`` transaction, and a section is a list, so the journal can
+#: serialise the write but never the caller's read-merge-write.  Two coordinators
+#: over one journal (a rebuilt control plane, a request thread plus the lifecycle
+#: worker, two control surfaces) therefore need one process-wide lock around the
+#: read, the merge and the write, or the last writer erases the other's rows.
+#: Cross-process writers remain the journal's contract: it serialises the
+#: transactions, not another process's merge.
+_JOURNAL_WRITE_LOCK = threading.RLock()
+
 
 def _seal(payload: Mapping[str, Any]) -> str:
     body = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
@@ -353,15 +365,77 @@ class ProfitSplitSagaCoordinator:
             self._records.pop(saga_id, None)
         del self._order[:overflow]
 
-    def _persist(self) -> None:
+    def _persist(self, *, drop_foreign: bool = False) -> None:
+        """Merge this instance's sagas into the journal section and write it back.
+
+        ``V2.9``: the section is a shared document, so a write may not be derived
+        from this instance's memory alone.  It used to be -- ``update(rows=...)``
+        with ``rows`` built from ``self._records`` -- which meant a second
+        coordinator (one built after ``reset_v21_state``, or the supervisor next
+        to the request thread) rewrote the section down to the handful of ids it
+        happened to hold.  Every id booked by the other instance vanished from
+        ``GET /api/v2/trades/sagas`` and ``compensate`` answered 404 for a saga
+        the client had just been handed.  :meth:`_merged_rows` carries foreign
+        ids through and lets this instance win for the ids it owns.
+
+        ``drop_foreign`` is the explicit clean-slate path used by :meth:`reset`,
+        which is documented to persist an *empty* section.
+        """
         self._prune()
-        rows = [self._records[saga_id].to_dict() for saga_id in self._order[-self.max_records :]]
         try:
-            self.journal.update(**{SAGA_JOURNAL_KEY: rows})
+            # The read and the write must be one critical section across every
+            # coordinator in this process; see ``_JOURNAL_WRITE_LOCK``.
+            with _JOURNAL_WRITE_LOCK:
+                rows = self._merged_rows(drop_foreign=drop_foreign)
+                self.journal.update(**{SAGA_JOURNAL_KEY: rows})
         except Exception as exc:  # noqa: BLE001 - counted, surfaced, never swallowed
             self.persist_errors += 1
             self.last_persist_error = f"{type(exc).__name__}: {exc}"
-            self._raise_persist_alert(len(rows))
+            self._raise_persist_alert(len(self._records))
+
+    def _journal_rows(self) -> list[dict[str, Any]]:
+        """The journal's current saga rows, exactly as written (includes foreign ids).
+
+        A journal that cannot be read or that holds a non-sequence answers an
+        empty list: the merge then reduces to this instance's own rows -- the
+        pre-merge behaviour -- instead of raising on a path that may already be
+        reporting a durability failure.
+        """
+        loader = getattr(self.journal, "load", None)
+        if not callable(loader):
+            return []
+        try:
+            state = loader()
+        except Exception:  # pragma: no cover - an unreadable journal is a clean slate
+            return []
+        rows = state.get(SAGA_JOURNAL_KEY) if isinstance(state, Mapping) else None
+        if not isinstance(rows, (list, tuple)):
+            return []
+        return [dict(row) for row in rows if isinstance(row, Mapping)]
+
+    def _merged_rows(self, *, drop_foreign: bool = False) -> list[dict[str, Any]]:
+        """This instance's rows overlaid on the journal's, bounded to ``max_records``.
+
+        Order is journal order first, then this instance's newest last, so the
+        retention cut below always drops the oldest *foreign* row before it drops
+        a row this instance is still serving from memory.  An id this instance
+        owns wins: that copy carries the newest checkpoint ladder.
+        """
+        merged: dict[str, Any] = {}
+        if not drop_foreign:
+            for row in self._journal_rows():
+                saga_id = str(row.get("saga_id", "") or "")
+                if not saga_id or saga_id in self._records:
+                    continue
+                merged[saga_id] = row
+        for saga_id in self._order:
+            record = self._records.get(saga_id)
+            if record is None:  # pragma: no cover - ``_order`` never outlives ``_records``
+                continue
+            merged[saga_id] = record.to_dict()
+        rows = list(merged.values())
+        cap = int(self.max_records)
+        return rows[-cap:] if len(rows) > cap else rows
 
     def _raise_persist_alert(self, row_count: int) -> None:
         """Raise ``PERSISTENCE_WRITE_FAILED`` without ever recursing.
@@ -423,6 +497,23 @@ class ProfitSplitSagaCoordinator:
             }
 
     # -- the saga ---------------------------------------------------------
+    def _replay_by_idempotency_key(self, dedupe: str) -> dict[str, Any] | None:
+        """The already-booked close carrying ``dedupe``, or ``None``.
+
+        Caller holds :attr:`_lock`, which is what makes this a decision and not a
+        hint: the scan and the insert it guards run in the same critical section,
+        so a concurrent duplicate can only see either no record (and book) or the
+        sealed record (and replay).  A replay returns the *original* record with
+        ``deduplicated: True`` and posts no leg -- the second caller receives the
+        same ``saga_id`` and the same money already booked by the first.
+        """
+        for existing in self._records.values():
+            if existing.idempotency_key == dedupe:
+                replay = existing.to_dict()
+                replay["deduplicated"] = True
+                return replay
+        return None
+
     def run_trade_close(
         self,
         *,
@@ -475,49 +566,73 @@ class ProfitSplitSagaCoordinator:
         if not (slippage == slippage):  # NaN guard
             slippage = 0.0
 
+        # ``V2.9``: the split policy is validated *before* this close writes
+        # anything.  ``SplitPolicy.__post_init__`` is the single owner of the
+        # regime rule, so constructing the policy here is the validation: an
+        # invalid ``regime`` used to raise at the split stage, i.e. AFTER the
+        # record was inserted and AFTER the statutory escrow posted, leaving an
+        # ``IN_PROGRESS`` saga holding real money and an unhandled 500 in front of
+        # the operator.  Refused here, the persisted book is untouched and the
+        # caller gets one clean ``ValueError`` with the schema's own message.
+        floor_pct = max(0, min(90, int(reserve_floor_pct)))
+        tax_pct = max(0, min(90 - floor_pct, int(tax_escrow_pct)))
+        policy_gate = SplitPolicy(
+            regime=str(regime or "NEUTRAL").upper(),
+            reserve_floor_pct=floor_pct,
+            tax_escrow_pct=tax_pct,
+        )
         dedupe = str(idempotency_key or "").strip()
+        # ``V2.9``: the idempotency decision, the record insert and the booking
+        # are ONE critical section.  The dedupe scan and the insert used to be
+        # two, so N concurrent closes carrying the same token all passed the scan
+        # before any of them inserted and the same P&L was booked N times.  The
+        # lock is held for the whole saga because the stages it guards (escrow,
+        # split, custody, reserve lock) *are* the booking: a replay another caller
+        # can see must never be a half-written record.
         with self._lock:
             if dedupe:
-                for existing in self._records.values():
-                    if existing.idempotency_key == dedupe:
-                        replay = existing.to_dict()
-                        replay["deduplicated"] = True
-                        return replay
-        if apply_statutory:
-            cost = self.cost_engine.breakdown(
-                token, notional, side=str(side or "SELL").upper() or "SELL"
+                replay = self._replay_by_idempotency_key(dedupe)
+                if replay is not None:
+                    return replay
+            if apply_statutory:
+                cost = self.cost_engine.breakdown(
+                    token, notional, side=str(side or "SELL").upper() or "SELL"
+                )
+                statutory = int(cost.total_micros)
+            else:
+                cost = None
+                statutory = 0
+            realized = gross - statutory
+            saga_id = hashlib.sha256(
+                f"{token}:{str(symbol).upper()}:{gross}:{notional}:{stamp}:{dedupe}".encode("utf-8")
+            ).hexdigest()[:24]
+            record = TradeCloseSaga(
+                saga_id=saga_id,
+                silo=token,
+                symbol=str(symbol).upper(),
+                side=str(side or "SELL").upper(),
+                mission_id=str(mission_id),
+                tranche_id=str(tranche_id),
+                regime=str(regime or "NEUTRAL").upper(),
+                gross_pnl_micros=gross,
+                notional_micros=notional,
+                statutory_cost_micros=statutory,
+                realized_net_micros=realized,
+                state="IN_PROGRESS",
+                stage="COST_ESCROW",
+                created_at_utc_ns=stamp,
+                updated_at_utc_ns=stamp,
+                idempotency_key=dedupe,
+                statutory_prepaid=not apply_statutory,
             )
-            statutory = int(cost.total_micros)
-        else:
-            cost = None
-            statutory = 0
-        realized = gross - statutory
-        saga_id = hashlib.sha256(
-            f"{token}:{str(symbol).upper()}:{gross}:{notional}:{stamp}:{dedupe}".encode("utf-8")
-        ).hexdigest()[:24]
-        record = TradeCloseSaga(
-            saga_id=saga_id,
-            silo=token,
-            symbol=str(symbol).upper(),
-            side=str(side or "SELL").upper(),
-            mission_id=str(mission_id),
-            tranche_id=str(tranche_id),
-            regime=str(regime or "NEUTRAL").upper(),
-            gross_pnl_micros=gross,
-            notional_micros=notional,
-            statutory_cost_micros=statutory,
-            realized_net_micros=realized,
-            state="IN_PROGRESS",
-            stage="COST_ESCROW",
-            created_at_utc_ns=stamp,
-            updated_at_utc_ns=stamp,
-            idempotency_key=dedupe,
-            statutory_prepaid=not apply_statutory,
-        )
 
-        with self._lock:
             self._records[saga_id] = record
-            self._order.append(saga_id)
+            if saga_id not in self._order:
+                # Two closes can collide on a caller-supplied ``now_ns`` (or on
+                # the same nanosecond) with no token; replacing the record is
+                # fine, appending the id twice is not -- ``_prune`` would then pop
+                # a record the surviving id still points at.
+                self._order.append(saga_id)
             escrow = (
                 {"posted": False, "reason": "CALLER_SUPPLIED_NET_PNL", "amount_micros": 0}
                 if cost is None
@@ -570,11 +685,17 @@ class ProfitSplitSagaCoordinator:
                 self._persist()
                 return record.to_dict()
 
+            progress = self._progress(record.mission_id, stamp)
+            if not (0.0 <= progress <= 1.0):
+                # A stub or exotic pacer can answer NaN/inf; a finite progress is
+                # guaranteed here so this construction cannot raise after the
+                # record exists and the escrow has posted.
+                progress = 0.0
             policy = SplitPolicy(
-                mission_progress=self._progress(record.mission_id, stamp),
-                regime=record.regime,
-                reserve_floor_pct=max(0, min(90, int(reserve_floor_pct))),
-                tax_escrow_pct=max(0, min(90 - max(0, min(90, int(reserve_floor_pct))), int(tax_escrow_pct))),
+                mission_progress=progress,
+                regime=policy_gate.regime,
+                reserve_floor_pct=policy_gate.reserve_floor_pct,
+                tax_escrow_pct=policy_gate.tax_escrow_pct,
             )
             record.rollbacks.append(f"REVERSE_SPLIT:{saga_id}")
             self._persist()
@@ -1048,6 +1169,18 @@ class ProfitSplitSagaCoordinator:
                 for marker in record.rollbacks
                 if marker.startswith("REVERSED_COST_ESCROW:") and ":" in marker
             }
+            # ``V2.8``: the sweep-funding reversal needs the same idempotency
+            # marker as the split and escrow arms.  ``compensate`` is retryable
+            # after ``COMPENSATION_PARTIAL``, and without this set a retry
+            # reversed ``CASH -> RESERVE_YIELD`` a second time: every leg stayed
+            # individually balanced, but the silo was short the funding amount
+            # on ``CASH`` and long it on the reserve.  Keyed by transfer id, so
+            # two different fundings in one close are each reversed exactly once.
+            reversed_funding: set[str] = {
+                marker.split(":", 1)[1]
+                for marker in record.rollbacks
+                if marker.startswith("REVERSED_SWEEP_FUNDING:") and ":" in marker
+            }
             for marker in reversed(list(record.rollbacks)):
                 if marker.startswith("REVOKE_QUOTA:") and self.quota_engine is not None:
                     quota_id = marker.split(":", 1)[1]
@@ -1088,8 +1221,16 @@ class ProfitSplitSagaCoordinator:
                         failures.append(f"LEDGER_REVERSAL_FAILED:{marker}:{detail}")
                 elif marker.startswith("REVERSE_SWEEP_FUNDING:"):
                     parts = marker.split(":")
+                    transfer_token = parts[1] if len(parts) > 1 else marker
+                    if transfer_token in reversed_funding:
+                        applied.append(f"ALREADY_REVERSED:{marker}")
+                        continue
                     ok, detail = self._reverse_sweep_funding(record, parts, stamp)
                     if ok:
+                        record.rollbacks.append(
+                            f"REVERSED_SWEEP_FUNDING:{transfer_token}"
+                        )
+                        reversed_funding.add(transfer_token)
                         applied.append(f"LEDGER_REVERSED:{marker}:{detail}")
                     else:
                         failures.append(f"LEDGER_REVERSAL_FAILED:{marker}:{detail}")
@@ -1319,7 +1460,7 @@ class ProfitSplitSagaCoordinator:
             dropped = len(self._records)
             self._records = {}
             self._order = []
-            self._persist()
+            self._persist(drop_foreign=True)
             return {"dropped": dropped, "saga_count": 0}
 
     # -- helpers ----------------------------------------------------------

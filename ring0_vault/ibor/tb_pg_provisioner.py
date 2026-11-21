@@ -45,6 +45,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
+# Cheap import (stdlib only, ``shutil``/``tempfile`` stay deferred inside) that
+# makes a provisioner-owned scratch replica reclaimable by the process-wide
+# ``atexit`` hook.  Ring 0 already depends on the ``core`` substrate.
+from core.temp_cleanup import mint_temp_dir
+
 __all__ = [
     "TigerBeetleProbe",
     "probe_tigerbeetle_binary",
@@ -1048,7 +1053,18 @@ class TigerBeetlePG16Provisioner:
         self._status: dict[str, Any] | None = None
 
     def format_temporary_replica(self, directory: str | Path | None = None) -> ReplicaFormatResult:
-        base = Path(directory) if directory else Path(tempfile.mkdtemp(prefix="nios-tb-"))
+        """Format a throwaway replica and report where it landed.
+
+        Ownership is explicit: ``directory is None`` means the provisioner owns
+        the scratch directory, so it is minted through
+        :mod:`core.temp_cleanup` and reclaimed by that module's ``atexit`` hook
+        (the formatted file is a ~1.06 GB TigerBeetle data file -- leaking one
+        per call is what filled ``%TEMP%``).  A caller-supplied ``directory``
+        belongs to the caller: the file must outlive this call for the caller's
+        own ``assert Path(result.path).exists()``, so nothing is deleted here.
+        """
+
+        base = Path(directory) if directory is not None else mint_temp_dir("nios-tb-")
         target = base / f"nios-{self.replica.cluster}-{self.replica.replica}.tigerbeetle"
         return format_replica(
             target,
