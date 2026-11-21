@@ -231,10 +231,24 @@ class PreMarketTotpRenewal:
         self._lead_minutes = int(lead_minutes)
         self._ttl_seconds = int(ttl_seconds)
         self._ttl_ns = self._ttl_seconds * _NS_PER_SECOND
-        self._renewer: Callable[[str, str], bool] = renewer or (lambda _silo, _venue: True)
+        #: ``P0-10``: there is **no** default renewer.
+        #:
+        #: The previous default was ``lambda _silo, _venue: True`` -- it reported
+        #: a successful broker two-factor renewal that never happened, so the
+        #: lifecycle worker's ``TOTP_EXPIRY_WARNING`` could never fire and a
+        #: genuinely expired broker session looked healthy right up to the first
+        #: rejected order.  An unconfigured machine now reports
+        #: ``MANUAL_2FA_REQUIRED`` instead of fabricating a token.
+        self._renewer: Callable[[str, str], bool] | None = renewer
         self._records: dict[str, TotpRenewalRecord] = {}
         for silo, venue in silos:
             self.register(silo, venue)
+
+    @property
+    def configured(self) -> bool:
+        """``True`` only when a real broker renewal callable was injected."""
+
+        return self._renewer is not None
 
     # -- introspection ----------------------------------------------------
     @property
@@ -359,8 +373,22 @@ class PreMarketTotpRenewal:
 
         transition(record, TotpRenewalState.RENEWING, now_ns=now)
         record.attempts += 1
+        renewer = self._renewer
+        if renewer is None:
+            # Honest failure, never a fabricated ``RENEWED``.  ``FAILED`` is the
+            # only transition ``RENEWING`` allows besides ``RENEWED``, and the
+            # reason token is what the lifecycle worker surfaces as
+            # ``TOTP_EXPIRY_WARNING``.
+            record.last_error = (
+                "MANUAL_2FA_REQUIRED: RENEWAL_UNCONFIGURED - no broker renewal "
+                "callable was injected, so the operator must complete 2FA by hand"
+            )
+            # Stamp today's window so the scheduler does not retry a task that
+            # cannot succeed until an operator supplies a renewer.
+            record.last_window_day = day
+            return transition(record, TotpRenewalState.FAILED, now_ns=now)
         try:
-            renewed = bool(self._renewer(record.silo, record.venue))
+            renewed = bool(renewer(record.silo, record.venue))
         except Exception as exc:  # noqa: BLE001 - a renewer failure is data
             record.last_error = f"{type(exc).__name__}: {exc}"
             return transition(record, TotpRenewalState.FAILED, now_ns=now)
@@ -425,6 +453,10 @@ class PreMarketTotpRenewal:
             "window_open": self._window(now)[0],
             "lead_minutes": self._lead_minutes,
             "ttl_seconds": self._ttl_seconds,
+            # ``P0-10``: an unconfigured machine says so instead of reporting a
+            # green renewal it never performed.
+            "renewer_configured": self.configured,
+            "manual_2fa_required": not self.configured,
             "records": records,
             "due": self.due(now_ns=now),
             "live_count": live_count,

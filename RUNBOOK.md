@@ -482,7 +482,7 @@ event.
 ### 1F.7 Release verification for `v3.10.0-V1.9`
 
 ```bash
-python -m pytest tests -q                 # 44 suites, 0 failed, 0 warnings
+python -m pytest tests -q                 # 45 suites, 0 failed, 0 warnings
 python scripts/run_nios.py --smoke-test   # ROWS=23, EXIT=0
 python scripts/preflight_golive.py --fast # 23/23 PASS, EXIT=0
 ```
@@ -585,7 +585,7 @@ Verification commands:
 
 ```bash
 python scripts/run_nios.py --smoke-test          # EXIT=0 required, 22 rows
-python -m pytest tests -q                        # 44 suites, 0 failures, 0 warnings
+python -m pytest tests -q                        # 45 suites, 0 failures, 0 warnings
 python scripts/preflight_golive.py --strict      # go-live readiness certificate, 23/23
 python scripts/preflight_golive.py --fast        # replay smoke receipt (interactive), 23/23
 ```
@@ -621,7 +621,7 @@ carry **zero** `<script>` tags with `src/`, `dist/assets/` and `package.json` ab
 the three gates may be waived.
 
 Release seal for `v4.8.0-V2.8` (operational hardening, seam audit, headless concurrency/restart
-soak): `pytest tests -q` must report **100% pass across all 44 suites, 0 failed, 0 warnings**,
+soak): `pytest tests -q` must report **100% pass across all 45 suites, 0 failed, 0 warnings**,
 `python scripts/run_nios.py --smoke-test` **23/23 EXIT=0 with zero new `nios-smoke-tb-*`
 directories leaked in `%TEMP%`**, `python scripts/preflight_golive.py --fast` **23/23 PASS,
 EXIT=0**, and `python scripts/headless_backend_soak.py` **EXIT=0**. The release removes the
@@ -633,9 +633,56 @@ headless writes/reads plus a full crash-restart rehydration. `src/`, `dist/asset
 `package.json` must stay absent and `dist/index.html` must carry **zero** `<script>` tags.
 None of the four gates may be waived.
 
+Release seal for `v4.8.2-V2.8` (Pass 2: security lockdown, SSRF/file-read block, live
+market-data truth and SEBI 2026 wiring) adds the hard boundary a fresh install needs:
+
+- **Loopback by default.** `scripts/run_nios.py` binds `127.0.0.1`. A non-loopback `--host` is a
+  fatal startup error unless `--allow-remote` is passed *and* an operator credential already exists.
+- **Pre-setup lockdown.** The live server boots with `fail_closed_before_setup=True`: until
+  `POST /api/v2/auth/setup` succeeds, only `/`, `/setup`, `/login`, the four `auth/*` routes,
+  `/api/v2/cockpit/health`, `/api/v2/status`, `/api/v2/instruments*` and `/api/v2/market/*` are
+  answered. Every other `/api/v2/*` route returns `401 SETUP_REQUIRED`, and `/docs`, `/redoc` and
+  `/openapi.json` return `404` (`NIOS_ENABLE_OPENAPI_DOCS=1` re-enables them for a local session).
+- **Session-gated reads.** Once an operator exists, the ledger, orders, logbook, brokers, settings,
+  alerts, sagas, post-mortems, analytics, memory, connectors, reconciliation, supervisor, preflight,
+  credential inventory and MCP surfaces all answer `401 AUTH_REQUIRED` without a PAPER or LIVE
+  session. Health, status, instruments and market data stay public; `/api/v2/status` is scrubbed of
+  any credential or vault detail.
+- **1 MiB body ceiling** (`64 KiB` on `/api/v2/mcp/call`) enforced in pure ASGI as
+  `413 PAYLOAD_TOO_LARGE`, plus `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`,
+  `Cross-Origin-Opener-Policy`, a `default-src 'none'` CSP and `Cache-Control: no-store` on
+  `auth/*` and `control/*`.
+- **Scoped lockout.** Failed logins are counted per `(username, client)` bucket, so five wrong
+  passwords from an attacker IP cannot lock the operator out of another client. `X-Forwarded-For`
+  is never trusted; the bucket is the transport identity the server actually observes.
+- **SSRF and local-file read blocked.** `core/url_guard.py` refuses every scheme but `https` (plus
+  the documented `http://127.0.0.1:11434` Ollama runtime), URL-embedded credentials and any
+  private, loopback, link-local (including `169.254.169.254`), multicast, reserved or unspecified
+  address -- literal *or* resolved -- and re-validates every redirect hop. It runs at the control
+  surface (`422 UNSAFE_BASE_URL`) and again at probe/egress.
+- **Live market-data truth.** In `LIVE_VENUE` the multi-tranche autopilot blocks any symbol without a
+  real aggregator tick (`SYNTHETIC_DATA_FORBIDDEN_IN_LIVE`), stamps `data_origin`, the committee
+  surface refuses synthetic `FactorPanel` debates with `409 SYNTHETIC_DATA_FORBIDDEN_IN_LIVE`, and
+  `feed_state()` reports `DEGRADED_SYNTHETIC` / `OFFLINE` instead of pretending to be live.
+- **Registered grounding and live circuit bands.** A LIVE silo rejects a self-hashed, unregistered
+  64-hex digest (`UNGROUNDED-NUMERICAL-CLAIM`) unless it is registered in the Ring 2 grounding
+  ledger or carries a verified Ring 1 claim frame; `SmartOMS` anchors the exchange circuit band on
+  live spot and fails closed with `LIVE_REFERENCE_PRICE_UNAVAILABLE` when the aggregator is silent.
+- **SEBI 2026 gates wired.** `NIOSCoreOrchestrator` constructs the firewall with the real exchange
+  calendar, `GlobalOpsTokenBucket` (10 OPS), `TrancheGuard`, `TrancheIndependenceGate`, the bus and
+  a local clock-health probe. For a LIVE silo a closed venue (`VENUE_CLOSED`), a spent OPS budget
+  (`OPS-LIMIT`), a missing egress allowlist (`EGRESS_IP_NOT_WHITELISTED`), a `GENERIC` algo id and a
+  raw `MARKET` order (`MARKET_ORDER_PROHIBITED_NSE_67753`) are all refused. `ConnectorRuntime`
+  rejects `MARKET` for the Indian silo outside offline replay (and in replay with
+  `strict_nse_rules=True`).
+- **Honest TOTP.** `PreMarketTotpRenewal()` with no injected renewer reports
+  `FAILED / MANUAL_2FA_REQUIRED / RENEWAL_UNCONFIGURED` instead of fabricating a broker token.
+
+Suite **45** (`tests/test_v2_8_pass2_security_truth_and_sebi.py`) proves every item above. All four
+release gates are unchanged and none may be waived.
+
 Release seal for `v4.8.1-V2.8` (Pass 1: durable IBOR, durable idempotency, exact partial fills,
-honest custody compensation and fail-closed interlocks): `pytest tests -q` must report **100%
-pass across all 44 suites, 0 failed, 0 warnings**, `python scripts/run_nios.py --smoke-test`
+pass across all 45 suites, 0 failed, 0 warnings**, `python scripts/run_nios.py --smoke-test`
 **23/23 EXIT=0 with zero new `nios-smoke-tb-*` directories leaked in `%TEMP%`**,
 `python scripts/preflight_golive.py --fast` **23/23 PASS, EXIT=0**, and
 `python scripts/headless_backend_soak.py` **EXIT=0**. A live boot now passes
@@ -653,7 +700,7 @@ Release seal for `v4.3.0-V2.3` (previous, retained for history): `pytest tests -
 **100% pass across every suite sealed in that release, 0 failed, 0 warnings** and `python scripts/preflight_golive.py --fast`
 had to report **23/23 PASS, EXIT=0**.
 
-### 3.2a The 44-suite inventory
+### 3.2a The 45-suite inventory
 
 | # | Suite | Covers |
 |---|---|---|

@@ -310,7 +310,7 @@ def test_gate4_regression_inventory_is_forty_suites() -> None:
         for path in (ROOT / "tests").glob("test_*.py")
         if path.is_file()
     )
-    assert len(suites) == 44, suites
+    assert len(suites) == 45, suites
     assert THIS_SUITE in suites
     missing = [name for name in BASELINE_SUITES if name not in suites]
     assert not missing, f"baseline suite(s) removed: {missing}"
@@ -506,7 +506,7 @@ def test_step2_headless_document_serves_both_new_controls(cockpit: Any) -> None:
     document = index.read_text(encoding="utf-8")
     assert "nios-frontend" in document
     assert "nios-release" in document
-    assert "v4.8.1-V2.8" in document
+    assert "v4.8.2-V2.8" in document
     assert "HEADLESS_API" in document
 
 
@@ -936,7 +936,7 @@ def test_all_11_cockpit_pages_and_spa_routes_are_served_and_hydrated(
     document = (FRONTEND / "dist" / "index.html").read_text(encoding="utf-8")
     assert "nios-frontend" in document
     assert "nios-release" in document
-    assert "v4.8.1-V2.8" in document
+    assert "v4.8.2-V2.8" in document
     assert "<script" not in document.lower()
     assert "/assets/" not in document
     assert not (FRONTEND / "src").exists()

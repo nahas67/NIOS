@@ -162,7 +162,16 @@ premium 247.0 bps.
 
 ## Test suite
 
-**44 suites · 0 failures · 0 warnings.** V2.8 Pass 1 (`v4.8.1-V2.8`) is a **durable-money,
+**45 suites · 0 failures · 0 warnings.** V2.8 Pass 2 (`v4.8.2-V2.8`) is the **security-lockdown
+and live-truth** seal: the server binds loopback by default, a fresh install answers
+`401 SETUP_REQUIRED` to every financial/control route until the operator exists, sensitive reads
+need a session, `/docs` is closed, a 1 MiB body ceiling and the hardening headers are enforced in
+pure ASGI, and the login lockout is scoped per `(username, client)` bucket. `core/url_guard.py`
+blocks SSRF and local-file reads at both the control surface and egress; a `LIVE_VENUE` autopilot
+refuses synthetic prices (`SYNTHETIC_DATA_FORBIDDEN_IN_LIVE`); a LIVE silo rejects unregistered
+grounding digests and anchors the circuit band on real spot; and the SEBI 2026 environment gates
+(calendar, 10 OPS, egress allowlist, registered algo id, no raw `MARKET` orders) are wired into the
+orchestrator's firewall. Suite 45 proves all of it. V2.8 Pass 1 (`v4.8.1-V2.8`) is a **durable-money,
 exact-settlement and fail-closed** release: a live boot owns a crash-safe file-backed IBOR
 (`ibor_ledger.sqlite3`, WAL + `synchronous=FULL`) instead of an in-memory book, never seeds demo
 capital, and rehydrates the exact vault balances, outbox holds and open positions on restart;

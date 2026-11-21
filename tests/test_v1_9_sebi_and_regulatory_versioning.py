@@ -309,9 +309,23 @@ def test_egress_ip_allowlist_rejects_unregistered_addresses(firewall) -> None:
 
 
 def test_pre_market_totp_renewal_state_machine_and_ttl() -> None:
-    machine = PreMarketTotpRenewal()
+    # ``P0-10``: a machine with no injected renewer must NOT report a broker
+    # token it never renewed.  The unconfigured contract is asserted first, then
+    # the state machine itself is exercised with a real (injected) renewer.
+    unconfigured = PreMarketTotpRenewal()
+    now = 1_767_582_300 * 1_000_000_000  # 2026-01-05 03:05 UTC, inside the window
+    manual = unconfigured.renew("INDIA_ZERODHA_DHAN", "zerodha", now_ns=now)
+    assert manual.state is TotpRenewalState.FAILED
+    assert manual.renewed_at_utc == 0
+    assert "MANUAL_2FA_REQUIRED" in manual.last_error
+    assert "RENEWAL_UNCONFIGURED" in manual.last_error
+    unconfigured_telemetry = unconfigured.telemetry(now_ns=now)
+    assert unconfigured_telemetry["renewer_configured"] is False
+    assert unconfigured_telemetry["manual_2fa_required"] is True
+    assert unconfigured_telemetry["live_count"] == 0
+
+    machine = PreMarketTotpRenewal(renewer=lambda silo, venue: True)
     # 2026-01-05 03:05 UTC is inside the 03:00 renewal window.
-    now = 1_767_582_300 * 1_000_000_000
     due = machine.due(now_ns=now)
     assert due, due
     record = machine.renew("INDIA_ZERODHA_DHAN", "zerodha", now_ns=now)
@@ -321,6 +335,7 @@ def test_pre_market_totp_renewal_state_machine_and_ttl() -> None:
     assert telemetry["live_count"] == 1
     assert telemetry["renew_at_utc_hour"] == 3
     assert telemetry["ist_renew_at"] == "08:30 IST"
+    assert telemetry["renewer_configured"] is True
 
     # TTL telemetry decays to zero without mutating the record.
     assert record.ttl_seconds_remaining(now + 24 * 3600 * 1_000_000_000) == 0

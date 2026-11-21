@@ -53,6 +53,7 @@ from core.llm_api_config import (
 )
 from core.llm_model_policy import ALLOWED_MODEL, MODEL_NOT_ALLOWED, coerce_model
 from core.os_tuning import LOW_LATENCY_SOCKET_OPTIONS
+from core.url_guard import UnsafeUrlError, validate_outbound_url
 
 __all__ = [
     "BASELINE_USD_PER_DAY",
@@ -868,6 +869,15 @@ class LLMHttp2TransportPool:
         self.http2_requested = bool(http2)
         self.http2_enabled = False
         self._owns_sync_client = client is None
+        #: ``P0-7``: a deterministic test double must never perform a DNS lookup,
+        #: but it also must never be pointed at ``file://``.  The egress guard
+        #: therefore keeps every scheme/address rule and skips resolution only
+        #: when one of these is installed.
+        self._mock_transport = bool(
+            client is not None
+            or isinstance(transport, httpx.MockTransport)
+            or isinstance(async_transport, httpx.MockTransport)
+        )
         self._sync_client = client if client is not None else self._build_sync_client(transport)
         if client is not None:
             # An injected client owns its own (mock) transport: nothing this pool
@@ -1137,9 +1147,22 @@ class LLMHttp2TransportPool:
                 # ``/chat/completions`` is the completion endpoint verbatim, so
                 # the path can never be appended twice.
                 completion_url = normalize_base_url(live_base)[1]
+                # ``P0-7``: the completion URL is the real egress target.  A
+                # mocked transport keeps the offline determinism (no resolver
+                # call) but still may not carry a non-HTTP scheme.
+                validate_outbound_url(
+                    completion_url,
+                    allow_local_ollama=True,
+                    resolve=not getattr(self, "_mock_transport", False),
+                )
                 return "POST", completion_url, headers, body
         if spec.kind == "ollama":
             url = f"{spec.base_url}/api/generate"
+            validate_outbound_url(
+                url,
+                allow_local_ollama=True,
+                resolve=not getattr(self, "_mock_transport", False),
+            )
             body: dict[str, Any] = {
                 "model": _dispatch_model(spec),
                 "prompt": prompt,
@@ -1152,6 +1175,11 @@ class LLMHttp2TransportPool:
             return "POST", url, headers, body
         if spec.kind == "anthropic":
             url = f"{spec.base_url}/v1/messages"
+            validate_outbound_url(
+                url,
+                allow_local_ollama=True,
+                resolve=not getattr(self, "_mock_transport", False),
+            )
             if key:
                 headers["x-api-key"] = key
             headers["anthropic-version"] = "2023-06-01"
@@ -1171,6 +1199,11 @@ class LLMHttp2TransportPool:
         # third spelling (``.../chat/completions/chat/completions``), which meant the
         # same endpoint URL 404'd in paper mode while working live.
         url = normalize_base_url(spec.base_url)[1] or f"{spec.base_url}{OPENAI_CHAT_PATH}"
+        validate_outbound_url(
+            url,
+            allow_local_ollama=True,
+            resolve=not getattr(self, "_mock_transport", False),
+        )
         if key:
             headers["authorization"] = f"Bearer {key}"
         body = {
@@ -1766,14 +1799,25 @@ def _probe_http_json(url: str, timeout_s: float, *, api_key: str = "") -> Any:
     import urllib.error
     import urllib.request
 
+    from core.url_guard import safe_urlopen
+
+    # ``P0-7``: this is the egress boundary, so the URL is validated *here* --
+    # not only where the operator typed it -- and every redirect hop is
+    # re-validated by the guard's opener.  A ``file://`` path, a private address
+    # or a cloud metadata host cannot reach the socket even if a caller skipped
+    # the ingress check.
     headers = {"User-Agent": "nios-llm-probe/1.0"}
     token = str(api_key or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+        with safe_urlopen(
+            request, timeout=timeout_s, allow_local_ollama=True
+        ) as response:
             body = response.read()
+    except UnsafeUrlError as exc:
+        raise ProviderUnavailable(f"UNSAFE_URL: {exc.code}") from exc
     except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
         raise ProviderUnavailable(f"{type(exc).__name__}: {exc}") from exc
     try:
@@ -1900,6 +1944,30 @@ def probe_llm_endpoints(
     ollama_style = (not openai_live1) and (
         provider1 in {"ollama", "local", "deterministic-local"} or _is_local_url(base1)
     )
+    # ``P0-7``: refuse an unsafe endpoint *before* it is probed.  An injected
+    # fetcher is a deterministic test double, so it skips DNS resolution but
+    # still cannot be handed ``file://`` or a literal private address.
+    resolve = fetcher is None
+    if base1:
+        try:
+            validate_outbound_url(
+                base1,
+                allow_local_ollama=provider1 in {"ollama", "local", "deterministic-local"}
+                or _is_local_url(base1),
+                resolve=resolve,
+            )
+        except UnsafeUrlError as exc:
+            raise UnsafeUrlError(exc.code, f"system1 base_url: {exc.detail}") from None
+    if base2:
+        try:
+            validate_outbound_url(
+                base2,
+                allow_local_ollama=provider2 in {"ollama", "local", "deterministic-local"}
+                or _is_local_url(base2),
+                resolve=resolve,
+            )
+        except UnsafeUrlError as exc:
+            raise UnsafeUrlError(exc.code, f"system2 base_url: {exc.detail}") from None
     if openai_live1:
         url1 = normalize_base_url(base1)[2]
     elif ollama_style and base1:

@@ -189,6 +189,8 @@ class MultiTrancheAutopilot:
         max_symbols: int = 274,
         base_weight: float = 0.01,
         severe_failure_modes: Sequence[str] = SEVERE_FAILURE_MODES,
+        live_mode: bool = False,
+        bar_aggregator: Any = None,
     ) -> None:
         self.registry = registry
         self.gate = gate
@@ -205,6 +207,13 @@ class MultiTrancheAutopilot:
         self.max_symbols = max(1, int(max_symbols))
         self.base_weight = max(0.0, float(base_weight))
         self.severe_failure_modes = tuple(str(item).upper() for item in severe_failure_modes)
+        #: ``P0-8``: when the runtime is in ``LIVE_VENUE`` the autopilot may not
+        #: size a tranche from a modelled number.  ``live_mode`` therefore turns
+        #: the deterministic hash score and every synthetic price into a *block*,
+        #: and only instruments with a real tick in the injected Ring 1
+        #: ``bar_aggregator`` can survive the scan.
+        self.live_mode = bool(live_mode)
+        self.bar_aggregator = bar_aggregator
         self._lock = threading.RLock()
         self._cycles = 0
         self._dispatched = 0
@@ -248,6 +257,7 @@ class MultiTrancheAutopilot:
                 "skipped_closed_count": 0,
                 "heat_used_pct": 0.0,
                 "heat_cap_pct": round(self.heat_cap_pct, 8),
+                "data_origin": "LIVE_AGGREGATOR" if self.live_mode else "DETERMINISTIC_MODEL",
                 "as_of_utc_ns": stamp,
             }
         paced = self._pacing_verdict(mission_id)
@@ -265,6 +275,7 @@ class MultiTrancheAutopilot:
                 "skipped_closed_count": 0,
                 "heat_used_pct": 0.0,
                 "heat_cap_pct": round(self.heat_cap_pct, 8),
+                "data_origin": "LIVE_AGGREGATOR" if self.live_mode else "DETERMINISTIC_MODEL",
                 "as_of_utc_ns": stamp,
             }
         with self._lock:
@@ -360,6 +371,8 @@ class MultiTrancheAutopilot:
                 "half_kelly_fraction": HALF_KELLY_FRACTION,
                 "dispatch_target": "SmartOMS",
                 "signed": False,
+                "live_mode": bool(self.live_mode),
+                "data_origin": "LIVE_AGGREGATOR" if self.live_mode else "DETERMINISTIC_MODEL",
                 "as_of_utc_ns": stamp,
                 "law": "sec_018 Law 4 - the default answer is no trade",
             }
@@ -391,6 +404,31 @@ class MultiTrancheAutopilot:
             if not self._market_open(silo, stamp):
                 closed.append({"silo": silo, "symbol": symbol, "reason": "MARKET_CLOSED"})
                 continue
+            if self.live_mode:
+                # ``P0-8``: a live cycle may only score an instrument the Ring 1
+                # aggregator is actually quoting.  No tick means no price, and a
+                # modelled price in a live decision path is the exact failure this
+                # gate exists to stop.
+                if self._live_mid(silo, symbol) is None:
+                    blocked.append(
+                        {
+                            "silo": silo,
+                            "symbol": symbol,
+                            "reason": "SYNTHETIC_DATA_FORBIDDEN_IN_LIVE",
+                        }
+                    )
+                    continue
+                if self._grounded_score(symbol) is None:
+                    # The hash fallback is a deterministic *model* number; it may
+                    # order a paper rehearsal but never size a live tranche.
+                    blocked.append(
+                        {
+                            "silo": silo,
+                            "symbol": symbol,
+                            "reason": "SYNTHETIC_DATA_FORBIDDEN_IN_LIVE",
+                        }
+                    )
+                    continue
             multiplier, reason = self._memory_view(silo, symbol)
             if reason:
                 blocked.append({"silo": silo, "symbol": symbol, "reason": reason})
@@ -398,6 +436,27 @@ class MultiTrancheAutopilot:
             candidates.append((symbol, silo, self._score(silo, symbol), multiplier))
         candidates.sort(key=lambda row: (-abs(row[2]), row[0], row[1]))
         return candidates, closed, blocked
+
+    def _live_mid(self, silo: str, symbol: str) -> float | None:
+        """The aggregator's real last spot for ``(silo, symbol)``, or ``None``."""
+
+        aggregator = self.bar_aggregator
+        if aggregator is None:
+            return None
+        reader = getattr(aggregator, "spot", None)
+        if not callable(reader):
+            return None
+        try:
+            payload = reader(silo=silo, symbol=symbol)
+        except Exception:  # pragma: no cover - a feed must never raise here
+            return None
+        if not isinstance(payload, Mapping):
+            return None
+        try:
+            price = float(payload.get("price_micros")) / 1_000_000.0
+        except (TypeError, ValueError):
+            return None
+        return price if math.isfinite(price) and price > 0.0 else None
 
     def _universe(self) -> list[tuple[str, str]]:
         registry = self.registry
@@ -419,6 +478,18 @@ class MultiTrancheAutopilot:
         for silo in silos:
             specs: Sequence[Any] = ()
             by_silo = getattr(registry, "by_silo", None)
+            if not callable(by_silo):
+                # ``P0-8``: the ring 0 *silo* registry knows venues, not
+                # instruments.  Without this fallback every autopilot cycle in the
+                # shipped gateway scanned an empty universe, which is why the live
+                # synthetic-data guard could never fire on a real symbol.  The
+                # canonical instrument catalogue owns the instrument mapping.
+                try:
+                    from core.instrument_registry import instrument_registry as catalog
+
+                    by_silo = getattr(catalog, "by_silo", None)
+                except Exception:  # pragma: no cover - a missing catalogue is empty
+                    by_silo = None
             if callable(by_silo):
                 try:
                     specs = tuple(by_silo(silo) or ())

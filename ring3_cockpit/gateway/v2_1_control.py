@@ -916,6 +916,14 @@ class V21ControlPlaneMixin:
     @property
     def multi_tranche_autopilot(self) -> MultiTrancheAutopilot:
         autopilot = getattr(self, "_multi_tranche_autopilot", None)
+        live_mode = self.connector_mode_is_live()
+        if autopilot is not None and bool(
+            getattr(self, "_multi_tranche_live_mode", None)
+        ) != live_mode:
+            # The operator hot-swapped the venue mode.  A cached autopilot would
+            # keep sizing from the old data contract (live -> model prices after
+            # a downgrade, or the reverse), so it is rebuilt, never mutated.
+            autopilot = None
         if autopilot is None:
             gate = None
             try:
@@ -933,9 +941,30 @@ class V21ControlPlaneMixin:
                 kill_latch=getattr(self, "kill_latch", None),
                 pacing=getattr(getattr(self, "missions", None), "pacing", None),
                 max_symbols=int(self.runtime_settings.settings.autopilot_max_symbols),
+                # ``P0-8``: a live venue run may only size a tranche from real
+                # aggregator ticks.  ``live_mode`` is derived from the journal-
+                # backed runtime setting, never from an import-time guess.
+                live_mode=live_mode,
+                bar_aggregator=self.bar_aggregator,
             )
             self._multi_tranche_autopilot = autopilot
+            self._multi_tranche_live_mode = live_mode
         return autopilot
+
+    def connector_mode_is_live(self) -> bool:
+        """``True`` only when the journal-backed runtime setting says ``LIVE_VENUE``.
+
+        Deliberately narrow: ``SANDBOX_TESTNET`` is a rehearsal, so it keeps the
+        deterministic model path.  A read failure answers ``False`` here and the
+        Ring 0 firewall still fails closed independently -- this flag only
+        decides which Ring 2 data contract is honest.
+        """
+
+        try:
+            mode = str(self.runtime_settings.settings.connector_mode or "")
+        except Exception:  # pragma: no cover - unreadable settings are not live
+            return False
+        return mode.strip().upper() == "LIVE_VENUE"
 
     def _exchange_calendar_v21(self) -> Any:
         """The real ``core.exchange_calendar`` *module* (``G3`` session gate).

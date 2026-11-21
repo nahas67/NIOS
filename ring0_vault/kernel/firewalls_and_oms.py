@@ -586,6 +586,9 @@ class SovereignPreTradeFirewall:
         tranche_guard: Any = None,
         independence_gate: Any = None,
         require_registered_algo_id: bool = False,
+        # ---- V2.8 Pass 2: live-only environment gates ---------------------
+        live_silos_provider: Any = None,
+        strict_environment_gates: bool = False,
         ssr_active: bool = False,
         last_sale_price: float = 0.0,
         prior_close_price: float = 0.0,
@@ -621,6 +624,20 @@ class SovereignPreTradeFirewall:
         self.tranche_guard = tranche_guard
         self.independence_gate = independence_gate
         self.require_registered_algo_id = bool(require_registered_algo_id)
+        #: ``P0-10``: which silos are *really* live right now.
+        #:
+        #: ``live_silos_provider`` is injected by :class:`NIOSCoreOrchestrator`
+        #: from the ring 0 silo registry.  When it is present, the environment
+        #: gates below (calendar, ops bucket, egress allowlist, clock health and
+        #: the registered algo id) are enforced for a LIVE silo and skipped for a
+        #: PAPER one, so an offline weekend replay still runs while a live order
+        #: can never bypass a closed venue or a spent OPS budget.
+        #:
+        #: With no provider and ``strict_environment_gates=False`` -- the pre-V2.8
+        #: construction used by every direct unit test -- a component the caller
+        #: passed explicitly is enforced unconditionally, exactly as before.
+        self.live_silos_provider = live_silos_provider
+        self.strict_environment_gates = bool(strict_environment_gates)
         self.ssr_active = bool(ssr_active)
         self.last_sale_price = float(last_sale_price)
         self.prior_close_price = float(prior_close_price)
@@ -701,6 +718,44 @@ class SovereignPreTradeFirewall:
         token = str(digest or "").strip().lower()
         return len(token) == 64 and all(char in _HEX for char in token)
 
+    # -- live-silo scoping (V2.8 Pass 2) ----------------------------------
+    def live_silos(self) -> frozenset[str]:
+        """The silos the injected provider reports as ``SiloMode.LIVE``."""
+
+        provider = self.live_silos_provider
+        if provider is None:
+            return frozenset()
+        try:
+            raw = provider() if callable(provider) else provider
+        except Exception:  # pragma: no cover - a broken provider fails closed
+            # A provider that cannot answer must not be read as "nothing live":
+            # that would silently disable every environment gate.
+            return frozenset({str(silo).upper() for silo in self.whitelists} or {"*"})
+        items = raw.items() if isinstance(raw, Mapping) else raw
+        live: set[str] = set()
+        for item in items or ():
+            if isinstance(item, Mapping):
+                token = item.get("silo") or item.get("silo_id") or ""
+            else:
+                token = getattr(item, "silo_id", item)
+            text = str(token or "").strip().upper()
+            if text:
+                live.add(text)
+        return frozenset(live)
+
+    def silo_is_live(self, silo: str) -> bool:
+        return str(silo or "").strip().upper() in self.live_silos()
+
+    def _gate_active(self, silo: str) -> bool:
+        """Whether the environment gates apply to this proposal's silo."""
+
+        if self.live_silos_provider is None and not self.strict_environment_gates:
+            # Legacy construction: every explicitly supplied component is live.
+            return True
+        if self.strict_environment_gates:
+            return True
+        return self.silo_is_live(silo)
+
     def verify_grounding(
         self,
         proposal: UnsignedProposal,
@@ -723,7 +778,16 @@ class SovereignPreTradeFirewall:
                 )
             return True, f"Ring 1 claim-frame SHA-256 verified ({len(frame)}-byte frame)"
 
-        if self.require_registered_grounding:
+        # ``P0-9``: on a LIVE silo a 64-hex digest is not evidence.  Any caller
+        # can compute ``sha256(json.dumps(number))``; only a digest that the
+        # Ring 2 grounding ledger actually registered proves the number came from
+        # a resolvable source fact.  A live order therefore needs registration
+        # even when the process-wide flag is off, unless a verified Ring 1 claim
+        # frame was supplied (handled above).
+        require_registered = bool(self.require_registered_grounding) or self.silo_is_live(
+            proposal.silo
+        )
+        if require_registered:
             store = self.grounding_store
             found = False
             if store is not None:
@@ -767,9 +831,14 @@ class SovereignPreTradeFirewall:
         """
         silo = str(proposal.silo).strip().upper()
         reduce_only = bool(getattr(proposal, "is_reduce_only", False))
+        # ``P0-10``: the five environment gates below are live-only unless the
+        # operator asked for a strict rehearsal.  A PAPER replay on a Sunday is a
+        # legitimate offline exercise; a LIVE order on a Sunday is a venue
+        # rejection and must never leave Ring 0.
+        env_gates = self._gate_active(silo)
 
         # E5 -- real clock health (fail closed on a budget breach).
-        if self.clock_health is not None:
+        if env_gates and self.clock_health is not None:
             health = self.clock_health() if callable(self.clock_health) else self.clock_health
             if isinstance(health, Mapping):
                 healthy = bool(health.get("ok", True))
@@ -786,7 +855,7 @@ class SovereignPreTradeFirewall:
                 )
 
         # E6 -- DST-aware venue calendar.
-        if self.calendar is not None:
+        if env_gates and self.calendar is not None:
             session = self.calendar.session_for(silo, now_ns)
             if session is None:
                 return (
@@ -795,7 +864,24 @@ class SovereignPreTradeFirewall:
                 )
 
         # B3 -- static egress IP allowlist.
-        whitelist = self.egress_whitelist.get(silo)
+        whitelist = self.egress_whitelist.get(silo) if env_gates else None
+        if (
+            silo == "INDIA_ZERODHA_DHAN"
+            and whitelist is None
+            and not reduce_only
+            and (self.silo_is_live(silo) or self.strict_environment_gates)
+        ):
+            # ``P0-10``: SEBI requires the algo to egress from a registered static
+            # IP.  "No allowlist configured" used to mean "no restriction"; for a
+            # LIVE Indian order it now means "not approved", so an unset
+            # ``NIOS_INDIA_EGRESS_WHITELIST`` blocks the order instead of silently
+            # allowing any IP.  A directly constructed PAPER firewall keeps the
+            # pre-V2.8 contract, which every unit test relies on.
+            return (
+                FirewallStage.EGRESS_IP,
+                "EGRESS_IP_NOT_WHITELISTED: no static egress allowlist is "
+                "configured for INDIA_ZERODHA_DHAN",
+            )
         if whitelist is not None:
             ip = str(self.egress_ip or "").strip()
             if not ip or ip not in whitelist:
@@ -813,14 +899,28 @@ class SovereignPreTradeFirewall:
                     FirewallStage.ALGO_ID,
                     "ALGO-ID-MISSING: Indian orders require exchange_algo_id",
                 )
-            if self.require_registered_algo_id and kind != "REGISTERED":
+            # A LIVE Indian order must carry a *registered* exchange algo id
+            # (``P0-10``); the GENERIC escape hatch is a paper-mode affordance.
+            # ``silo_is_live`` is the precise predicate: it is ``False`` for a
+            # directly constructed firewall with no live provider (the pre-V2.8
+            # contract) and ``True`` only for a silo the registry armed.
+            if (self.require_registered_algo_id or self.silo_is_live(silo)) and kind != "REGISTERED":
                 return (
                     FirewallStage.ALGO_ID,
                     f"ALGO-ID-MISSING: {algo_id} is GENERIC but this silo requires a REGISTERED id",
                 )
+            # ``P0-10``: NSE/MSD/67753 forbids a raw MARKET algo order, because a
+            # market order cannot carry the mandated price protection.
+            order_type = str(getattr(proposal, "order_type", "LIMIT") or "LIMIT").upper()
+            if env_gates and order_type == "MARKET" and not reduce_only:
+                return (
+                    FirewallStage.RISK_LIMITS,
+                    "MARKET_ORDER_PROHIBITED_NSE_67753: NSE/MSD/67753 prohibits raw "
+                    "MARKET algo orders; use LIMIT/MARKETABLE_LIMIT with price protection",
+                )
 
         # B2 -- global 10 OPS integer-micro token bucket.
-        if self.ops_bucket is not None:
+        if env_gates and self.ops_bucket is not None:
             try:
                 granted = bool(self.ops_bucket.acquire(now_ns=now_ns))
             except Exception:  # pragma: no cover - a limiter must fail closed
@@ -1821,6 +1921,8 @@ class SmartOMS:
         drawdown: DrawdownCircuitBreaker | None = None,
         margin_provider: Callable[[str], int | None] | None = None,
         kill_latch: Any = None,
+        spot_provider: Callable[..., float | None] | None = None,
+        live_silos_provider: Any = None,
     ) -> None:
         self.outbox = outbox
         self.bus = bus
@@ -1841,6 +1943,15 @@ class SmartOMS:
         #: never consulted it, so a tripped kill switch only stopped the
         #: gateway while a direct Ring 0 caller could still stage an order.
         self.kill_latch = kill_latch
+        #: ``P0-9``: the exchange circuit band must be anchored on the **live**
+        #: spot, not on the modelled reference close.  ``spot_provider`` is
+        #: wired by the composition root to ``LiveBarAggregator.spot``; a live
+        #: silo whose aggregator has no tick fails closed instead of validating a
+        #: price against a stale constant.
+        if spot_provider is not None and not callable(spot_provider):
+            raise TypeError("spot_provider must be callable")
+        self.spot_provider = spot_provider
+        self.live_silos_provider = live_silos_provider
         self._lock = threading.RLock()
         self._chasers: dict[str, MakerPegChaser] = {}
         self._events: list[ExecutionEvent] = []
@@ -1949,16 +2060,85 @@ class SmartOMS:
         # it from there.
         return check
 
+    def _silo_is_live(self, silo: str) -> bool:
+        provider = self.live_silos_provider
+        if provider is None:
+            return False
+        try:
+            raw = provider() if callable(provider) else provider
+        except Exception:  # pragma: no cover - fail closed
+            return True
+        items = raw.items() if isinstance(raw, Mapping) else raw
+        token = str(silo or "").strip().upper()
+        for item in items or ():
+            if isinstance(item, Mapping):
+                name = item.get("silo") or item.get("silo_id") or ""
+            else:
+                name = getattr(item, "silo_id", item)
+            if str(name or "").strip().upper() == token:
+                return True
+        return False
+
+    def _live_spot(self, silo: str, symbol: str) -> float | None:
+        """Real spot from the injected provider, or ``None`` when unavailable."""
+
+        provider = self.spot_provider
+        if provider is None:
+            return None
+        try:
+            answer = provider(silo, symbol)
+        except TypeError:
+            try:
+                answer = provider(silo=silo, symbol=symbol)  # type: ignore[call-arg]
+            except Exception:  # pragma: no cover - provider is advisory
+                return None
+        except Exception:  # pragma: no cover - provider is advisory
+            return None
+        value: Any = answer
+        if isinstance(answer, Mapping):
+            micros = answer.get("price_micros")
+            if micros is not None:
+                try:
+                    candidate = float(micros) / 1_000_000.0
+                except (TypeError, ValueError):  # pragma: no cover - defensive
+                    return None
+            else:
+                value = answer.get("price")
+                candidate = None
+                try:
+                    candidate = float(value) if value is not None else None
+                except (TypeError, ValueError):  # pragma: no cover - defensive
+                    return None
+            if candidate is None:
+                return None
+            return candidate if math.isfinite(candidate) and candidate > 0.0 else None
+        if isinstance(answer, (int, float)) and not isinstance(answer, bool):
+            candidate = float(answer)
+            return candidate if math.isfinite(candidate) and candidate > 0.0 else None
+        return None
+
     def _enforce_circuit_band(self, spec: Any, price: float) -> None:
-        """Reject a limit price outside the exchange circuit band."""
+        """Reject a limit price outside the exchange circuit band.
+
+        The anchor is the live spot when the provider has one.  On a LIVE silo a
+        missing spot is a hard failure (``LIVE_REFERENCE_PRICE_UNAVAILABLE``): a
+        band computed from ``_REFERENCE_PRICES`` would happily approve an order at
+        yesterday's price and hand the venue a rejected -- or worse, a filled at a
+        shock price -- order.
+        """
         band_pct = float(getattr(spec, "circuit_limit_pct", 0.0) or 0.0)
         if band_pct <= 0.0:
             return
+        silo = str(getattr(spec, "silo", "") or "")
+        symbol = str(getattr(spec, "symbol", "") or "")
+        live_spot = self._live_spot(silo, symbol) if self.spot_provider is not None else None
+        if live_spot is None and self._silo_is_live(silo):
+            raise ValueError("LIVE_REFERENCE_PRICE_UNAVAILABLE")
         # Lazy import: ``core.market_features_store`` imports the registry and
         # must not be pulled in at module import time (cycle + cold-start cost).
         from core.market_features_store import reference_price
 
-        spot = float(reference_price(spec))
+        spot = float(live_spot) if live_spot is not None else float(reference_price(spec))
         if not math.isfinite(spot) or spot <= 0.0:
             return
         if not math.isfinite(price):

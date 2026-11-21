@@ -252,6 +252,7 @@ class ConnectorRuntime:
         weight_budget: int = BINANCE_WEIGHT_BUDGET,
         kill_latch: Any = None,
         guard: Any = None,
+        strict_nse_rules: bool = False,
     ) -> None:
         mode = str(connector_mode or "OFFLINE_REPLAY").strip().upper()
         if mode not in CONNECTOR_MODES:
@@ -265,6 +266,13 @@ class ConnectorRuntime:
         #: isolated runtime (and every existing caller) still constructs.
         self.kill_latch = kill_latch
         self.guard = guard
+        #: ``P0-10``: NSE circular ``NSE/MSD/67753`` prohibits a raw ``MARKET``
+        #: algo order.  The venue must receive a ``LIMIT`` (or a marketable limit
+        #: carrying price protection), so the restriction is enforced on every
+        #: mode that is not the deterministic offline replay -- and in replay too
+        #: when ``strict_nse_rules`` is set, so a rehearsal cannot model an order
+        #: the exchange would reject.
+        self.strict_nse_rules = bool(strict_nse_rules)
         self.connector_mode = mode
         self.allow_network = bool(allow_network)
         self.transports: dict[str, Callable[[str, Mapping[str, Any]], Mapping[str, Any]]] = {
@@ -442,6 +450,20 @@ class ConnectorRuntime:
             if token in ALGO_ID_SILOS and not str(algo_id or "").strip():
                 # SEBI/NSE: an untagged algo order is not a legal order.
                 raise self._reject("ALGO_ID_MISSING", token, symbol)
+            if (
+                token == "INDIA_ZERODHA_DHAN"
+                and kind == "MARKET"
+                and (self.connector_mode != "OFFLINE_REPLAY" or self.strict_nse_rules)
+            ):
+                # ``P0-10``: NSE/MSD/67753 -- an algo order must carry price
+                # protection, which a raw MARKET order cannot.  Raised before any
+                # transport sees the request, so a live Dhan/Zerodha adapter can
+                # never be handed an illegal order.
+                raise ConnectorError(
+                    "MARKET_ORDER_PROHIBITED_NSE_67753",
+                    "NSE/MSD/67753 prohibits raw MARKET algo orders; use "
+                    "LIMIT/MARKETABLE_LIMIT with price protection",
+                )
             self._weight(token, stamp=stamp)
             if self.connector_mode == "OFFLINE_REPLAY":
                 order = self._offline_order(

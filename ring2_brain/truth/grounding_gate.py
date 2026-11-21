@@ -248,6 +248,21 @@ class GroundingLedger:
         except KeyError as exc:
             raise KeyError(f"no grounded packet with digest {digest!r}") from exc
 
+    def has_grounding_hash(self, digest: str) -> bool:
+        """Whether ``digest`` is a packet this ledger actually registered.
+
+        ``P0-9``: Ring 0's Stage-1 grounding gate asks this question for every
+        LIVE proposal.  It must be a *registry* lookup, not a hash-shape check:
+        any caller can compute ``sha256(json.dumps(number))``, so a well-formed
+        digest proves nothing.  Only a digest the Ring 2 ledger committed is
+        evidence that the number came from a resolvable source fact.
+        """
+
+        token = str(digest or "").strip().lower()
+        if len(token) != 64:
+            return False
+        return token in self._packets
+
     def latest(self, symbol: str) -> GroundedFactPacket | None:
         entries = self._by_symbol.get(str(symbol).strip().upper(), [])
         return self.get(entries[-1].digest) if entries else None

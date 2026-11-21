@@ -29,6 +29,7 @@ and every hop fails closed.
 from __future__ import annotations
 
 import math
+import os
 import tempfile
 import time
 import uuid
@@ -36,6 +37,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from core import exchange_calendar
+from core.clock_health import clock_health_probe
 from core.feature_store import FeatureStore
 from core.llm_transport import LLMHttp2TransportPool, TokenBudgetLedger
 from core.nats_bus import LocalJetStreamBus
@@ -66,13 +69,16 @@ from ring0_vault.ibor.ledger_outbox import (
     InSiloProfitRatchet,
     LedgerStore,
     SiloGuard,
+    TrancheGuard,
     to_micros,
 )
+from ring0_vault.kernel.exchange_ops_limiter import GlobalOpsTokenBucket
 from ring0_vault.kernel.firewalls_and_oms import (
     ADR009ReduceOnlyFastPath,
     OrderSigner,
     SmartOMS,
     SovereignPreTradeFirewall,
+    TrancheIndependenceGate,
 )
 from ring0_vault.silos.key_vault.llm_credentials import LLMKeyVault
 from ring0_vault.silos.key_vault.broker_credentials import BrokerCredentialVault
@@ -270,6 +276,26 @@ class PipelineReport:
         }
 
 
+def _egress_allowlist() -> dict[str, frozenset[str]]:
+    """Static egress IP allowlist, loaded from the environment (``P0-10``).
+
+    ``NIOS_INDIA_EGRESS_WHITELIST`` is a comma-separated list of the static
+    egress IPs SEBI has registered for the Indian silo.  When it is unset the
+    mapping is empty, which means the firewall has no allowlist to enforce for
+    that silo -- but ``P0-10`` closes exactly that hole: the India gate demands a
+    verified allowlist whenever the silo is LIVE, so an unset variable can no
+    longer be mistaken for "no restriction".
+    """
+
+    raw = os.environ.get("NIOS_INDIA_EGRESS_WHITELIST", "").strip()
+    if not raw:
+        return {}
+    tokens = tuple(token.strip() for token in raw.split(",") if token.strip())
+    if not tokens:
+        return {}
+    return {"INDIA_ZERODHA_DHAN": frozenset(tokens)}
+
+
 class NIOSCoreOrchestrator:
     """One deterministic runtime that owns all four rings."""
 
@@ -365,6 +391,11 @@ class NIOSCoreOrchestrator:
             self.feature_store, persist_trust=False
         )
         self.registry = registry if registry is not None else MarketSiloRegistry()
+        #: ``P0-9``: an optional Ring 1 market-data aggregator bound by the Ring 3
+        #: composition root.  ``None`` means "no live tick source attached", which
+        #: the OMS treats as a hard failure on a LIVE silo rather than silently
+        #: validating a band against the modelled reference close.
+        self.bar_aggregator: Any = None
         self.committee = System2InvestmentCommittee(
             ledger=self.grounding,
             feature_store=self.feature_store,
@@ -444,6 +475,22 @@ class NIOSCoreOrchestrator:
             },
             grounding_store=self.grounding,
             require_registered_grounding=bool(require_registered_grounding),
+            # ---- V2.8 Pass 2 (P0-9/P0-10): the real environment gates ----
+            # Every component below is the shipped implementation, not a stub.
+            # ``live_silos_provider`` scopes enforcement to silos the registry
+            # has actually armed for LIVE, so an offline PAPER replay keeps its
+            # deterministic weekend behaviour while a live order can never
+            # bypass a closed venue, a spent OPS budget, a missing egress
+            # allowlist or a drifted clock.
+            calendar=exchange_calendar,
+            ops_bucket=GlobalOpsTokenBucket(),
+            tranche_guard=TrancheGuard(self.ledger),
+            independence_gate=TrancheIndependenceGate(),
+            bus=self.bus,
+            egress_ip=os.environ.get("NIOS_EGRESS_IP", "").strip(),
+            egress_whitelist=_egress_allowlist(),
+            clock_health=clock_health_probe(),
+            live_silos_provider=self._live_silo_ids,
         )
         self.ratchet = InSiloProfitRatchet(self.ledger)
         self.oms = SmartOMS(
@@ -454,6 +501,12 @@ class NIOSCoreOrchestrator:
             ratchet=self.ratchet,
             # V2.8 Pass 1: Ring 0's own order entry honours the global latch.
             kill_latch=self.kill_latch,
+            # V2.8 Pass 2 (P0-9): the circuit band anchors on real spot when a
+            # market-data aggregator is attached, and fails closed on a LIVE silo
+            # with no tick.  ``bar_aggregator`` is bound by the Ring 3 composition
+            # root (``ControlPlane``); the orchestrator owns only the read seam.
+            spot_provider=self._spot_for_oms,
+            live_silos_provider=self._live_silo_ids,
         )
         self.adr009 = ADR009ReduceOnlyFastPath(
             signer=self.signer, guard=self.guard, oms=self.oms, ledger=self.ledger
@@ -599,6 +652,42 @@ class NIOSCoreOrchestrator:
             # positive NAV; wipe it before the operator can ever observe it.
             # A *replayed* durable book is never wiped by a plain boot.
             self.reset_to_clean_slate()
+
+    # -- V2.8 Pass 2: live-market-data read seams --------------------------
+    def _live_silo_ids(self) -> frozenset[str]:
+        """The silos the ring 0 registry currently has armed for LIVE."""
+
+        try:
+            return frozenset(str(silo.silo_id) for silo in self.registry.live_silos())
+        except Exception:  # pragma: no cover - a broken registry fails closed
+            return frozenset(str(silo) for silo in self.silos)
+
+    def _spot_for_oms(self, silo: str, symbol: str) -> float | None:
+        """Real live spot for the OMS circuit band, or ``None``.
+
+        Reads the Ring 1 aggregator the composition root attached.  ``None`` is
+        *not* silently replaced by a model price: :meth:`SmartOMS._enforce_circuit_band`
+        refuses a LIVE silo in that state (``LIVE_REFERENCE_PRICE_UNAVAILABLE``).
+        """
+
+        aggregator = self.bar_aggregator
+        if aggregator is None:
+            return None
+        reader = getattr(aggregator, "spot", None)
+        if not callable(reader):
+            return None
+        try:
+            payload = reader(silo=silo, symbol=symbol)
+        except Exception:  # pragma: no cover - a feed must never raise here
+            return None
+        if not isinstance(payload, Mapping):
+            return None
+        micros = payload.get("price_micros")
+        try:
+            value = float(micros) / 1_000_000.0
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) and value > 0.0 else None
 
     # -- V1.1 clean slate --------------------------------------------------
     def reset_to_clean_slate(self) -> dict[str, Any]:
@@ -1486,11 +1575,19 @@ class NIOSCoreOrchestrator:
         return report
 
     # -- lifecycle --------------------------------------------------------
-    def control_app(self):
-        """Return the FastAPI app wired to this orchestrator."""
+    def control_app(self, *, fail_closed_before_setup: bool | None = None):
+        """Return the FastAPI app wired to this orchestrator.
+
+        ``fail_closed_before_setup`` defaults to the control plane's own flag
+        (``False`` for an in-process test harness).  ``scripts/run_nios.py``
+        passes ``True`` so a real server boot answers ``401 SETUP_REQUIRED`` to
+        everything but the setup/login surface until the operator exists.
+        """
         from ring3_cockpit.gateway.control_plane import create_app
 
-        return create_app(self.control)
+        return create_app(
+            self.control, fail_closed_before_setup=fail_closed_before_setup
+        )
 
     def trigger_global_kill_switch(self, client: Any = None) -> dict[str, Any]:
         """Measure one global halt/re-arm pair through the Ring 3 control plane.

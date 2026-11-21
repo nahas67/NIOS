@@ -617,6 +617,23 @@ def boot_one(report: Report, args: argparse.Namespace, dataroot: Path) -> dict[s
             _boot_failure(report, server, "boot1")
             return None
 
+        # ``P0-6``: a real server boot is *locked down* until the operator exists.
+        # The soak must prove that first, because it is the surface a scanner
+        # hits before anyone has logged in.
+        locked = session.get("/api/v2/cockpit/ledger")
+        report.check(
+            "security.pre_setup_lockdown",
+            locked.status == 401 and "SETUP_REQUIRED" in locked.text,
+            f"anonymous GET /api/v2/cockpit/ledger before /setup -> "
+            f"{locked.status} {_short(locked.text, 70)}",
+        )
+        docs = session.get("/docs")
+        report.check(
+            "security.pre_setup_docs_closed",
+            docs.status == 404,
+            f"GET /docs before /setup -> {docs.status}",
+        )
+
         setup = session.post("/api/v2/auth/setup", {
             "username": OPERATOR["username"], "password": OPERATOR["password"],
             "live_pin": OPERATOR["live_pin"], "start_clean_slate": True})

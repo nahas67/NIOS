@@ -93,6 +93,7 @@ from core.schemas import (
     PlainEnglishCockpitCard,
 )
 from core.telemetry import LatencyASGIMiddleware, gateway_telemetry
+from core.url_guard import UnsafeUrlError, validate_outbound_url
 from ring0_vault.kernel.firewalls_and_oms import (
     ADR009ReduceOnlyFastPath,
     ExecutionEvent,
@@ -1738,6 +1739,7 @@ class ControlPlane(V21ControlPlaneMixin):
         state_journal: Any = None,
         mission_surface: Any = None,
         mission_feasibility: Any = None,
+        fail_closed_before_setup: bool = False,
     ) -> None:
         self.ledger = ledger
         self.firewall = firewall
@@ -1757,6 +1759,15 @@ class ControlPlane(V21ControlPlaneMixin):
         self.key_vault = key_vault if key_vault is not None else LLMKeyVault()
         self.strategy_id = str(strategy_id)
         self.llm_budget_usd = float(llm_budget_usd)
+        #: ``P0-6``: a production boot serves **nothing** but the setup/login
+        #: surface until the operator credential exists.
+        #:
+        #: Default ``False`` keeps every pre-V1.1 in-process unit test (and the
+        #: documented "legacy install with no operator" contract) byte-for-byte
+        #: compatible; ``scripts/run_nios.py`` -- the only live server boot --
+        #: passes ``True`` so a freshly installed, unconfigured instance cannot be
+        #: driven into ``LIVE`` mode by an anonymous caller.
+        self.fail_closed_before_setup = bool(fail_closed_before_setup)
         self.scanner = scanner
         self.shadow_twin = shadow_twin
         self.cascade_runner = cascade_runner
@@ -5292,6 +5303,17 @@ class ControlPlane(V21ControlPlaneMixin):
                 status_code=422,
                 detail=f"unknown silo {silo!r}; expected one of {known}",
             )
+        # ``P0-8``: this endpoint scores a *synthetic* ``FactorPanel.generate``
+        # universe.  On a LIVE silo that is a fabricated price every step of the
+        # way down to the proposal, so it is refused rather than silently
+        # producing a "live" recommendation from modelled data.  A caller with a
+        # real feature panel must go through the live path (Ring 2 committee run
+        # against aggregator output), not this rehearsal surface.
+        if self.silo_mode_is_live(silo):
+            raise HTTPException(
+                status_code=409,
+                detail="SYNTHETIC_DATA_FORBIDDEN_IN_LIVE",
+            )
         scanner = self.scanner
         if scanner is None:
             scanner = VectorizedFactorScanner()
@@ -5325,6 +5347,17 @@ class ControlPlane(V21ControlPlaneMixin):
                 candidate = row
                 symbol_match = True
                 break
+        if requested != "AUTO" and not symbol_match:
+            # ``P0-8``: never answer a question about one instrument with another
+            # instrument's thesis.  Paper mode reports ``symbol_match: False`` and
+            # still returns the top row (documented rehearsal behaviour); a LIVE
+            # silo refuses outright, because a substituted symbol is a fabricated
+            # position the operator never asked for.
+            if self.silo_mode_is_live(silo):
+                raise HTTPException(
+                    status_code=409,
+                    detail="SYMBOL_NOT_IN_LIVE_UNIVERSE",
+                )
         engine = self._contagion_engine_for(silo)
         cascade = engine.run(
             ShockVector(18.0, 1.3, 4.0, 0.2, tags=("value_absorption",)),
@@ -5426,6 +5459,10 @@ class ControlPlane(V21ControlPlaneMixin):
             "requested_symbol": requested,
             "symbol": str(candidate.symbol),
             "symbol_match": symbol_match,
+            # ``P0-8``: this thesis was generated from ``FactorPanel.generate``,
+            # not from a venue feed.  The label travels with the payload so no
+            # downstream consumer can mistake it for live market truth.
+            "data_origin": "DETERMINISTIC_MODEL",
             "rank": int(candidate.rank),
             "score": float(candidate.score),
             "price": float(candidate.price),
@@ -5644,6 +5681,23 @@ class ControlPlane(V21ControlPlaneMixin):
             "generated_at_ns": time.time_ns(),
         }
 
+    def silo_mode_is_live(self, silo: str) -> bool:
+        """``True`` only when the ring 0 registry reports this silo as LIVE."""
+
+        try:
+            entry = self.registry.get(str(silo))
+        except Exception:
+            return False
+        mode = getattr(entry, "mode", None)
+        probe = getattr(mode, "is_live", None)
+        if callable(probe):
+            try:
+                return bool(probe())
+            except Exception:  # pragma: no cover - defensive
+                return str(mode).upper().endswith("LIVE")
+        text = str(mode or "").strip().upper()
+        return text in {"LIVE", "SILOMODE.LIVE"}
+
     def feed_state(self) -> dict[str, Any]:
         """Which market-data path is live: public dual-vendor or paper autopilot."""
 
@@ -5672,7 +5726,41 @@ class ControlPlane(V21ControlPlaneMixin):
             )
         if self._feed_report:
             body["last_cycle"] = self._feed_report
+        # ``P0-8``: an honest effective status.  A degraded dual-vendor cycle that
+        # fell back to labelled synthetic frames must not report "live", or the
+        # cockpit (and an operator) believes the tape is real while every price is
+        # modelled.
+        body["effective_feed_status"] = self._effective_feed_status(
+            str(mode), body.get("silo_modes") or {}, body.get("connector") or {}
+        )
         return body
+
+    @staticmethod
+    def _effective_feed_status(
+        feed_mode: str, silo_modes: Mapping[str, Any], connector: Mapping[str, Any]
+    ) -> str:
+        """One token that describes what the numbers actually came from."""
+
+        if feed_mode != "LIVE_PUBLIC_DUAL_VENDOR":
+            return "PAPER_MODEL"
+        token = str(feed_mode)
+        modes = [str(value).upper() for value in (silo_modes or {}).values()]
+        if not modes:
+            status = str(connector.get("mode") or "").upper()
+            if status:
+                modes = [status]
+        if not modes:
+            # No connector attached at all: the "live" switch is decorative.
+            return "OFFLINE"
+        synthetic = {value for value in modes if "SYNTHETIC" in value}
+        live = {value for value in modes if value == "LIVE"}
+        if synthetic and not live:
+            return "DEGRADED_SYNTHETIC"
+        if synthetic and live:
+            return "PARTIALLY_DEGRADED_SYNTHETIC"
+        if not live:
+            return "OFFLINE"
+        return token if token == "LIVE_PUBLIC_DUAL_VENDOR" else "LIVE"
 
     # -- Phase 3 Step 2: feed hot-swap --------------------------------
     def set_feed_mode(self, request: FeedControlRequest) -> dict[str, Any]:
@@ -5734,7 +5822,15 @@ class ControlPlane(V21ControlPlaneMixin):
             return self.feed_connector
         from ring2_brain.truth.live_public_feeds import MultiSiloFeedConnector
 
-        self.feed_connector = MultiSiloFeedConnector(guard=self.feed_guard)
+        # ``P0-8``: in ``LIVE_VENUE`` the connector must **not** fabricate a
+        # synthetic quote when a vendor is unreachable or the venue is closed.
+        # A labelled synthetic fallback is correct for a rehearsal tape and a
+        # fabrication inside a live decision path, so the mode decides it.
+        live_venue = self.connector_mode_is_live()
+        self.feed_connector = MultiSiloFeedConnector(
+            guard=self.feed_guard,
+            synthetic_fallback=not live_venue,
+        )
         return self.feed_connector
 
     def _run_feed_cycle(self) -> dict[str, Any]:
@@ -5893,6 +5989,7 @@ class ControlPlane(V21ControlPlaneMixin):
         """Ping System 1 / System 2 under the strict 250 ms hard cap."""
 
         from core.llm_transport import HARD_TIMEOUT_MS, probe_llm_endpoints
+        from core.url_guard import UnsafeUrlError
 
         timeout_ms = (
             float(request.timeout_ms)
@@ -5911,14 +6008,22 @@ class ControlPlane(V21ControlPlaneMixin):
                 "completion_tokens": snapshot.get("completion_tokens", 0),
                 "total_tokens": snapshot.get("total_tokens", 0),
             }
-        report = probe_llm_endpoints(
-            system1=self._llm["1"].to_dict(),
-            system2=self._llm["2"].to_dict(),
-            hard_timeout_ms=cap,
-            fetcher=self._llm_probe_fetcher,
-            live_config=live_cfg,
-            token_usage=token_usage,
-        )
+        try:
+            report = probe_llm_endpoints(
+                system1=self._llm["1"].to_dict(),
+                system2=self._llm["2"].to_dict(),
+                hard_timeout_ms=cap,
+                fetcher=self._llm_probe_fetcher,
+                live_config=live_cfg,
+                token_usage=token_usage,
+            )
+        except UnsafeUrlError as exc:
+            # ``P0-7``: a stored endpoint that fails the guard cannot be probed.
+            # 422 (not 502) because the operator's own configuration is the
+            # problem, and the code says exactly which rule it broke.
+            raise HTTPException(
+                status_code=422, detail=f"UNSAFE_BASE_URL: {exc.code}"
+            ) from None
         report["operator"] = str(request.operator) if request is not None else "ring3.operator"
         report["zero_restart"] = True
         report["write_only_credentials"] = True
@@ -9366,6 +9471,25 @@ class ControlPlane(V21ControlPlaneMixin):
         slot_key = str(request.system)
         slot = self._llm[slot_key]
         updated: list[str] = []
+        # ``P0-7``: the base URL is validated at ingress, before it is stored.
+        # A ``file:///C:/Users/.../.env``, an arbitrary loopback port or a cloud
+        # metadata host is refused with ``422 UNSAFE_BASE_URL`` instead of being
+        # persisted for the next probe to dial.  Resolution is skipped here
+        # (nothing is dialed yet and configuration must work offline), but every
+        # scheme/credential/literal-address rule still applies.
+        if request.base_url is not None:
+            provider = str(request.provider or slot.provider or "").strip().lower()
+            try:
+                validate_outbound_url(
+                    str(request.base_url),
+                    allow_local_ollama=provider == "ollama",
+                    resolve=False,
+                )
+            except UnsafeUrlError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"UNSAFE_BASE_URL: {exc.code}",
+                ) from None
         # V2.7 (PART 4.5): one shared LLM slot table, so a concurrent settings
         # probe or budget read must never observe a half-applied patch.
         with self._state_lock:
@@ -10560,6 +10684,354 @@ def _static_cache_control(path: Path | str) -> str:
     return CACHE_CONTROL_STATIC
 
 
+#: ``P0-6``: the one-mebibyte global request-body ceiling.
+DEFAULT_MAX_BODY_BYTES: int = 1_048_576
+#: ``P0-6``: ``/api/v2/mcp/call`` keeps its tighter 64 KiB ceiling.
+MCP_CALL_MAX_BODY_BYTES: int = 65_536
+MCP_CALL_PATH = "/api/v2/mcp/call"
+
+#: ``P0-6``: security headers stamped on every HTTP response.  ``default-src
+#: 'none'`` is deliberately terminal: this is a JSON API with a static,
+#: zero-JavaScript document, so it needs no script, no image and no frame.
+SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "DENY"),
+    ("referrer-policy", "no-referrer"),
+    ("cross-origin-opener-policy", "same-origin"),
+    ("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'"),
+)
+
+#: ``P0-6``: routes that stay readable before an operator credential exists.
+SETUP_PUBLIC_PATHS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/setup",
+        "/login",
+        "/favicon.ico",
+        "/api/v2/auth/setup",
+        "/api/v2/auth/status",
+        "/api/v2/auth/session",
+        "/api/v2/auth/login/paper",
+        "/api/v2/auth/login/live",
+        "/api/v2/auth/elevate-live",
+        "/api/v2/cockpit/health",
+        "/api/v2/status",
+    }
+)
+
+#: ``P0-6``: non-financial surfaces that stay public even in lockdown.
+SETUP_PUBLIC_PREFIXES: tuple[str, ...] = (
+    "/metrics",
+    "/api/v2/instruments",
+    "/api/v2/market/",
+)
+SETUP_PUBLIC_EXACT: frozenset[str] = frozenset(
+    {"/api/v2/instruments", "/api/v2/market", "/api/v2/market/"}
+)
+
+#: ``P0-6``: financial/operational reads that require a session once an operator
+#: exists.  Each one leaks the book, the credentials inventory or the control
+#: surface to an unauthenticated caller.
+SENSITIVE_READ_PATHS: frozenset[str] = frozenset(
+    {
+        "/api/v2/cockpit/ledger",
+        "/api/v2/cockpit/orders",
+        "/api/v2/cockpit/logbook",
+        "/api/v2/cockpit/brokers",
+        "/api/v2/cockpit/state",
+        "/api/v2/cockpit/overview",
+        "/api/v2/cockpit/agents",
+        "/api/v2/cockpit/backtest",
+        "/api/v2/cockpit/forge",
+        "/api/v2/cockpit/analyzer",
+        "/api/v2/cockpit/quant",
+        "/api/v2/cockpit/mcp",
+        "/api/v2/control/brokers/credentials",
+        "/api/v2/control/vault/status",
+        "/api/v2/control/preflight",
+        "/api/v2/control/extensions",
+        "/api/v2/control/supervisor",
+        "/api/v2/alerts",
+        "/api/v2/settings",
+        "/api/v2/reconciliation/status",
+        "/api/v2/lifecycle/status",
+        "/api/v2/connectors/status",
+        "/api/v2/connectors/orders",
+        "/api/v2/connectors/positions",
+        "/api/v2/connectors/balances",
+        "/api/v2/trades/sagas",
+        "/api/v2/post-mortems",
+        "/api/v2/analytics/performance",
+        "/api/v2/memory/entities",
+        "/api/v2/memory/episodes",
+        "/api/v2/mcp/tools",
+        "/api/v2/mcp/sse",
+    }
+)
+
+#: Prefixes of the same class (a per-id read off a sensitive collection).
+SENSITIVE_READ_PREFIXES: tuple[str, ...] = (
+    "/api/v2/control/agents/tasks/",
+    "/api/v2/trades/sagas/",
+    "/api/v2/mcp/",
+)
+
+
+#: ``P0-6``: key fragments that must never appear in the *public* status
+#: document.  ``/api/v2/status`` is reachable without a session, so vault paths,
+#: credential masks and key material are dropped defensively even if a future
+#: field starts carrying them.
+_PUBLIC_STATUS_FORBIDDEN = (
+    "vault_path",
+    "credential",
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "pin_hash",
+    "private_key",
+    "fernet",
+)
+
+
+def _scrub_public_payload(value: Any) -> Any:
+    """Recursively drop credential/vault keys from a public document."""
+
+    if isinstance(value, Mapping):
+        return {
+            str(key): _scrub_public_payload(item)
+            for key, item in value.items()
+            if not any(
+                token in str(key).lower() for token in _PUBLIC_STATUS_FORBIDDEN
+            )
+        }
+    if isinstance(value, (list, tuple)):
+        return [_scrub_public_payload(item) for item in value]
+    return value
+
+
+class _BodyTooLargeForMid(Exception):
+    """Raised by :class:`MaxBodySizeASGIMiddleware`'s counting ``receive``."""
+
+class MaxBodySizeASGIMiddleware:
+    """Pure-ASGI request-body ceiling that refuses *before* Pydantic parses.
+
+    ``@app.middleware("http")`` (``BaseHTTPMiddleware``) would run the route in a
+    task group and buffer the body, which is the exact SSE/streaming hazard the
+    CSRF rewrite removed.  This class therefore wraps ``receive`` and counts as
+    the bytes arrive:
+
+    * a declared ``Content-Length`` above the ceiling is refused with no route
+      execution at all;
+    * a chunked upload is counted, and the receive callable raises the moment the
+      running total crosses the ceiling -- before the handler can materialise the
+      payload in memory;
+    * ``413 PAYLOAD_TOO_LARGE`` is sent only if the downstream response has not
+      started, so a handler that already began streaming is never corrupted.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        max_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        mcp_call_bytes: int = MCP_CALL_MAX_BODY_BYTES,
+        mcp_call_path: str = MCP_CALL_PATH,
+    ) -> None:
+        self.app = app
+        self.max_bytes = max(1, int(max_bytes))
+        self.mcp_call_bytes = max(1, int(mcp_call_bytes))
+        self.mcp_call_path = str(mcp_call_path)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path") or ""
+        limit = self.mcp_call_bytes if path == self.mcp_call_path else self.max_bytes
+
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1")
+            for key, value in (scope.get("headers") or ())
+        }
+        declared = (headers.get("content-length") or "").strip()
+        if declared:
+            try:
+                if int(declared) > limit:
+                    await JSONResponse(
+                        status_code=413,
+                        content={"detail": "PAYLOAD_TOO_LARGE", "limit": limit},
+                        headers={"connection": "close"},
+                    )(scope, receive, send)
+                    return
+            except ValueError:  # pragma: no cover - a malformed length is the parser's problem
+                pass
+
+        counted = 0
+        started = False
+
+        async def _send(message: dict[str, Any]) -> None:
+            nonlocal started
+            if message.get("type") == "http.response.start":
+                started = True
+            await send(message)
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal counted
+            message = await receive()
+            if message.get("type") == "http.request":
+                body = message.get("body") or b""
+                counted += len(body)
+                if counted > limit:
+                    raise _BodyTooLargeForMid(limit)
+            return message
+
+        try:
+            await self.app(scope, _receive, _send)
+        except _BodyTooLargeForMid as exc:
+            if started:  # pragma: no cover - a streaming handler owns its response
+                raise
+            await JSONResponse(
+                status_code=413,
+                content={"detail": "PAYLOAD_TOO_LARGE", "limit": int(exc.args[0])},
+                headers={"connection": "close"},
+            )(scope, receive, send)
+
+
+class SecurityHeadersASGIMiddleware:
+    """Stamp the browser-hardening headers on every HTTP response (``P0-6``)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path") or ""
+        no_store = path.startswith("/api/v2/auth/") or path.startswith(
+            "/api/v2/control/"
+        )
+
+        async def _send(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                existing = {
+                    key.decode("latin-1").lower()
+                    for key, _value in (message.get("headers") or ())
+                }
+                additions: list[tuple[bytes, bytes]] = [
+                    (key.encode("latin-1"), value.encode("latin-1"))
+                    for key, value in SECURITY_HEADERS
+                    if key not in existing
+                ]
+                if no_store and "cache-control" not in existing:
+                    additions.append((b"cache-control", b"no-store"))
+                if additions:
+                    message["headers"] = list(message.get("headers") or ()) + additions
+            await send(message)
+
+        await self.app(scope, receive, _send)
+
+
+class NiosAuthGateASGIMiddleware:
+    """``P0-6`` pre-setup lockdown + session gate for sensitive reads.
+
+    Two distinct policies, because they answer two distinct questions:
+
+    * **Before an operator exists** and ``fail_closed_before_setup`` is set, only
+      the setup/login surface (plus static ``/`` and non-financial status) is
+      answered; every other ``/api/v2/*`` route is ``401 SETUP_REQUIRED``.  A
+      freshly installed box therefore cannot be walked into ``LIVE`` mode by an
+      anonymous caller.
+    * **Once an operator exists**, a sensitive financial/operational read needs a
+      valid PAPER or LIVE session, or it is ``401 AUTH_REQUIRED``.
+
+    Implemented in pure ASGI so the SSE streams keep their zero-buffer path, and
+    so the rule holds for every route without depending on a decorator having
+    been remembered on each one.
+    """
+
+    def __init__(self, app: Any, *, control: Any = None, fail_closed: bool = False) -> None:
+        self.app = app
+        self.control = control
+        self.fail_closed = bool(fail_closed)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path") or ""
+        if not path.startswith("/api/v2/"):
+            await self.app(scope, receive, send)
+            return
+
+        control = self.control
+        if control is None:  # pragma: no cover - defensive
+            await self.app(scope, receive, send)
+            return
+
+        try:
+            initialized = bool(control.operator_auth_initialized())
+        except Exception:  # pragma: no cover - unreadable vault fails closed
+            initialized = True
+
+        if not initialized:
+            if not self.fail_closed:
+                # Legacy install: the pre-V1.1 contract is unchanged.
+                await self.app(scope, receive, send)
+                return
+            if path in SETUP_PUBLIC_PATHS or path in SETUP_PUBLIC_EXACT or any(
+                path.startswith(prefix) for prefix in SETUP_PUBLIC_PREFIXES
+            ):
+                await self.app(scope, receive, send)
+                return
+            await JSONResponse(
+                status_code=401,
+                content={
+                    "detail": "SETUP_REQUIRED",
+                    "hint": "POST /api/v2/auth/setup to create the operator credential",
+                },
+            )(scope, receive, send)
+            return
+
+        # ---- an operator exists: sensitive reads need a session -----------
+        sensitive = path in SENSITIVE_READ_PATHS or any(
+            path.startswith(prefix) for prefix in SENSITIVE_READ_PREFIXES
+        )
+        if not sensitive:
+            await self.app(scope, receive, send)
+            return
+
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1")
+            for key, value in (scope.get("headers") or ())
+        }
+        token = (headers.get("x-nios-session") or "").strip()
+        if not token:
+            token = _cookie_value(headers.get("cookie", ""), "nios_session")
+        try:
+            control.session_guard(token or None)
+        except HTTPException:
+            await JSONResponse(
+                status_code=401, content={"detail": "AUTH_REQUIRED"}
+            )(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+def _cookie_value(cookie_header: str, name: str) -> str:
+    """Extract one cookie value from a raw ``Cookie`` header (stdlib only)."""
+
+    prefix = f"{name}="
+    for part in str(cookie_header or "").split(";"):
+        token = part.strip()
+        if token.startswith(prefix):
+            return token[len(prefix) :].strip()
+    return ""
+
+
 class _CachedStaticFiles(StaticFiles):
     """``StaticFiles`` that stamps the same Cache-Control policy as the SPA route.
 
@@ -10576,7 +11048,12 @@ class _CachedStaticFiles(StaticFiles):
         return response
 
 
-def create_app(control: ControlPlane, *, static_dir: str | Path | None = None) -> FastAPI:
+def create_app(
+    control: ControlPlane,
+    *,
+    static_dir: str | Path | None = None,
+    fail_closed_before_setup: bool | None = None,
+) -> FastAPI:
     """Build the Ring 3 ASGI app around an existing control plane.
 
     V1.6 is **headless**: there is no React/Vite application in the tree.  A
@@ -10586,6 +11063,26 @@ def create_app(control: ControlPlane, *, static_dir: str | Path | None = None) -
     registered last.
     """
     from contextlib import asynccontextmanager
+
+    #: ``P0-6``: the lockdown scope.  An explicit argument wins; otherwise the
+    #: control plane's own flag decides (``False`` for every in-process test).
+    fail_closed = (
+        bool(control.fail_closed_before_setup)
+        if fail_closed_before_setup is None
+        else bool(fail_closed_before_setup)
+    )
+    #: ``P0-6``: ``/docs``, ``/redoc`` and ``/openapi.json`` are an unauthenticated
+    #: map of the whole control surface.  They are disabled in lockdown unless the
+    #: operator explicitly re-enables them for a local debugging session.
+    docs_enabled = os.environ.get("NIOS_ENABLE_OPENAPI_DOCS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    docs_options: dict[str, Any] = {}
+    if fail_closed and not docs_enabled:
+        docs_options = {"docs_url": None, "redoc_url": None, "openapi_url": None}
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -10644,6 +11141,7 @@ def create_app(control: ControlPlane, *, static_dir: str | Path | None = None) -
             f"{DOCUMENT_ID} REST/SSE control plane (sec_004, sec_011, sec_016)."
         ),
         lifespan=_lifespan,
+        **docs_options,
     )
     app.add_middleware(
         CORSMiddleware,
@@ -10789,6 +11287,26 @@ def create_app(control: ControlPlane, *, static_dir: str | Path | None = None) -
         exclude_content_types=_GZIP_EXCLUDED_CONTENT_TYPES,
     )
 
+    #: ``P0-6``: the three security layers, innermost first.
+    #:
+    #: ``MaxBodySizeASGIMiddleware`` refuses a payload above the ceiling before a
+    #: Pydantic model can materialise it (1 MiB globally, 64 KiB on
+    #: ``/api/v2/mcp/call``).  ``NiosAuthGateASGIMiddleware`` enforces the
+    #: pre-setup lockdown and the session requirement on sensitive reads.
+    #: ``SecurityHeadersASGIMiddleware`` is added last so it wraps both and the
+    #: headers are present even on the ``401``/``413`` those two emit.
+    #: All three are pure ASGI: ``text/event-stream`` crosses them without a
+    #: body pump, so the SSE hub keeps its first-frame latency.
+    app.add_middleware(
+        MaxBodySizeASGIMiddleware,
+        max_bytes=DEFAULT_MAX_BODY_BYTES,
+        mcp_call_bytes=MCP_CALL_MAX_BODY_BYTES,
+    )
+    app.add_middleware(
+        NiosAuthGateASGIMiddleware, control=control, fail_closed=fail_closed
+    )
+    app.add_middleware(SecurityHeadersASGIMiddleware)
+
     @app.exception_handler(RequestValidationError)
     async def _validation_error(
         request: Request, exc: RequestValidationError
@@ -10866,8 +11384,8 @@ def create_app(control: ControlPlane, *, static_dir: str | Path | None = None) -
             "page": "status",
             "version": PLATFORM_VERSION,
             "document_id": DOCUMENT_ID,
-            "system": control.system_status(),
-            "contagion": contagion,
+            "system": _scrub_public_payload(control.system_status()),
+            "contagion": _scrub_public_payload(contagion),
             "workspace_mode": workspace_mode_of(
                 getattr(control, "_workspace_mode", "PAPER")
             ),
@@ -11837,6 +12355,12 @@ def create_app(control: ControlPlane, *, static_dir: str | Path | None = None) -
     async def cockpit_spa_fallback(full_path: str) -> Any:
         head = full_path.split("/", 1)[0]
         if head in {"api", "metrics"}:
+            raise HTTPException(status_code=404, detail="Not Found")
+        # ``P0-6``: in lockdown the API map is disabled, and the catch-all must
+        # not answer for it.  Without this, ``/docs`` and ``/openapi.json`` fell
+        # through to the headless placeholder page and returned ``200`` -- which
+        # reads exactly like a published schema to a scanner.
+        if docs_options and full_path in {"docs", "redoc", "openapi.json"}:
             raise HTTPException(status_code=404, detail="Not Found")
         if index_html.is_file():
             root = bundle.resolve()

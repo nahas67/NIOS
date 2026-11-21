@@ -75,8 +75,36 @@ def _temp_cleanup():
     return _TEMP_CLEANUP
 
 
-DEFAULT_HOST = "0.0.0.0"
+#: ``P0-6``: a fresh install binds **loopback only**.  ``0.0.0.0`` was the
+#: default, which published an unauthenticated control plane (broker mode, LLM
+#: keys, kill switch) to every host on the network the moment the process
+#: started.  Reaching the network now costs an explicit ``--allow-remote`` *and*
+#: an initialized operator credential.
+DEFAULT_HOST = "127.0.0.1"
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1", "::"})
 DEFAULT_PORT = 8000
+
+
+def _operator_initialized() -> bool:
+    """Whether a sovereign operator credential exists on disk (``P0-6``).
+
+    Reads the same Ring 0 vault the control plane reads, so a fatal bind check
+    and an HTTP ``401 SETUP_REQUIRED`` can never disagree about whether the
+    install has been set up.
+    """
+
+    try:
+        from ring0_vault.silos.key_vault.operator_auth import default_operator_auth
+
+        auth = default_operator_auth()
+        probe = getattr(auth, "is_initialized", None) or getattr(
+            auth, "initialized", None
+        )
+        if not callable(probe):
+            return False
+        return bool(probe())
+    except Exception:  # pragma: no cover - an unreadable vault fails closed
+        return True
 
 #: Operator Note #2: when the default port is busy and no port was forced,
 #: the launcher takes the first free port in this inclusive range.
@@ -316,9 +344,9 @@ def build_runtime(
     )
 
 
-def fastapi_app(runtime):
+def fastapi_app(runtime, *, fail_closed_before_setup: bool | None = None):
     """The unified FastAPI app (REST + SSE + MCP + static React bundle)."""
-    return runtime.control_app()
+    return runtime.control_app(fail_closed_before_setup=fail_closed_before_setup)
 
 
 # ---------------------------------------------------------------------------
@@ -1071,8 +1099,38 @@ def run_server(
     workspace: str | Path | None = None,
     allow_port_fallback: bool = True,
     clean_slate: bool | None = None,
+    allow_remote: bool = False,
 ) -> int:
     import uvicorn
+
+    # ``P0-6``: refuse to publish an unauthenticated control plane.  A
+    # non-loopback bind needs ``--allow-remote`` *and* an operator credential on
+    # disk; anything else is a fatal startup error rather than a warning, because
+    # a warning on a headless box is a log line nobody reads.
+    bind = str(host or "").strip()
+    loopback = bind in LOOPBACK_HOSTS or bind.startswith("127.")
+    if not loopback:
+        operator_ready = _operator_initialized()
+        if not allow_remote:
+            print(
+                f"[NIOS] FATAL: refusing to bind {bind!r}. A non-loopback bind "
+                "publishes the Ring 3 control plane to the network; pass "
+                "--allow-remote together with an initialized operator credential."
+            )
+            return 2
+        if not operator_ready:
+            print(
+                f"[NIOS] FATAL: refusing to bind {bind!r} before the operator "
+                "credential exists. Create it on loopback (POST /api/v2/auth/setup) "
+                "and re-run."
+            )
+            return 2
+    if bind in ("0.0.0.0", "::"):
+        print(
+            "[NIOS] WARNING: binding every interface with --allow-remote is an "
+            "explicit operator decision; the control plane is authenticated but "
+            "network-reachable."
+        )
 
     requested = DEFAULT_PORT if port is None else int(port)
     resolved = resolve_port(host, requested, allow_fallback=allow_port_fallback)
@@ -1111,7 +1169,7 @@ def run_server(
     runtime = build_runtime(workspace, clean_slate=wipe, ledger_path=ledger_file)
 
     try:
-        app = fastapi_app(runtime)
+        app = fastapi_app(runtime, fail_closed_before_setup=True)
         uvicorn.run(app, host=host, port=resolved, log_level="info")
     finally:
         runtime.close()
@@ -1265,6 +1323,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--smoke-test", action="store_true", help="boot all rings and self-check")
     parser.add_argument("--host", default=os.environ.get("NIOS_HOST", DEFAULT_HOST))
+    #: ``P0-6``: a non-loopback bind is opt-in and still requires an operator.
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help=(
+            "permit a non-loopback --host (needs an initialized operator "
+            "credential; the default bind is 127.0.0.1)"
+        ),
+    )
     parser.add_argument(
         "--port",
         type=int,
@@ -1372,6 +1439,7 @@ def main(argv: list[str] | None = None) -> int:
             workspace=args.workspace,
             allow_port_fallback=not forced,
             clean_slate=force_clean,
+            allow_remote=bool(getattr(args, "allow_remote", False)),
         )
     except PortUnavailable as exc:
         print(f"[NIOS] FATAL: {exc}", file=sys.stderr)

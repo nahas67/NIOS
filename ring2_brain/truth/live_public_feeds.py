@@ -1808,6 +1808,19 @@ class LiveDualVendorFeedConnector:
         return {
             "silo": self.silo,
             "mode": self._mode,
+            # ``P0-8``: one honest token for "what did the last frame actually
+            # come from".  ``DEGRADED_SYNTHETIC`` means the venue was unreachable
+            # and the frame is modelled; ``OFFLINE`` means synthetic fallback was
+            # disabled and there is no frame at all.
+            "effective_feed_status": (
+                "LIVE"
+                if self._mode == FEED_MODE_LIVE
+                else (
+                    "DEGRADED_SYNTHETIC"
+                    if bool(self.synthetic_fallback)
+                    else "OFFLINE"
+                )
+            ),
             "venues": {"primary": self.primary, "secondary": self.secondary},
             "symbols": list(self.symbols),
             "rounds": self.round_index,
@@ -2074,11 +2087,33 @@ class MultiSiloFeedConnector:
         }
 
     def status(self) -> dict[str, Any]:
+        statuses = {
+            silo: str(
+                (conn.status() or {}).get("effective_feed_status")
+                or ("LIVE" if conn.mode == FEED_MODE_LIVE else "OFFLINE")
+            )
+            for silo, conn in self.connectors.items()
+        }
+        unique = set(statuses.values())
+        if not unique:
+            effective = "OFFLINE"
+        elif unique == {"LIVE"}:
+            effective = "LIVE"
+        elif "DEGRADED_SYNTHETIC" in unique and "LIVE" in unique:
+            effective = "PARTIALLY_DEGRADED_SYNTHETIC"
+        elif unique == {"DEGRADED_SYNTHETIC"}:
+            effective = "DEGRADED_SYNTHETIC"
+        else:
+            effective = "OFFLINE"
         return {
             "kind": "multi_silo_dual_vendor",
             "silos": list(self.silos),
             "feed_mode": self.feed_mode,
             "mode": self.mode,
+            # ``P0-8``: the aggregate of the per-silo tokens, so a cockpit that
+            # shows "live" is telling the truth for every silo it displays.
+            "effective_feed_status": effective,
+            "silo_status": statuses,
             "rounds": self.rounds,
             "cycle_at_ns": self._last_cycle_ns,
             "symbols": {

@@ -758,6 +758,13 @@ def test_middleware_stack_order_is_csrf_gzip_envelope_latency_cors(cockpit) -> N
     names = [middleware.cls.__name__ for middleware in app.user_middleware]
     assert names == [
         "NiosCsrfASGIMiddleware",  # V2.7: pure ASGI, never BaseHTTPMiddleware
+        # V2.8 Pass 2 (P0-6): three pure-ASGI security layers, outermost first.
+        # ``SecurityHeadersASGIMiddleware`` wraps the gate and the body cap so the
+        # headers are stamped on their ``401``/``413`` too; the gate sits outside
+        # the cap so an unauthenticated caller is refused before a byte is read.
+        "SecurityHeadersASGIMiddleware",
+        "NiosAuthGateASGIMiddleware",
+        "MaxBodySizeASGIMiddleware",
         "GZipMiddleware",
         "BaseHTTPMiddleware",  # _envelope_middleware
         "LatencyASGIMiddleware",
@@ -768,6 +775,9 @@ def test_middleware_stack_order_is_csrf_gzip_envelope_latency_cors(cockpit) -> N
     assert classes["LatencyASGIMiddleware"].kwargs["metric"] == "http_request"
     assert classes["GZipMiddleware"].kwargs["minimum_size"] == 1024
     assert "text/event-stream" in classes["GZipMiddleware"].kwargs["exclude_content_types"]
+    # The body ceiling is a real number, not "unlimited".
+    assert classes["MaxBodySizeASGIMiddleware"].kwargs["max_bytes"] == 1_048_576
+    assert classes["MaxBodySizeASGIMiddleware"].kwargs["mcp_call_bytes"] == 65_536
 
 
 def test_no_starlette_http_middleware_decorator_remains_for_latency(cockpit) -> None:
@@ -1001,7 +1011,7 @@ def test_analytics_performance_still_parses_after_the_fast_serialiser(cockpit) -
 
 def test_suite41_belongs_to_the_forty_one_suite_release() -> None:
     suites = sorted(path.name for path in (ROOT / "tests").glob("test_*.py"))
-    assert len(suites) == 44, suites
+    assert len(suites) == 45, suites
     assert SUITE_NAME in suites
     assert "test_v2_3_telemetry_closure_and_ui_split.py" in suites
     assert (ROOT / "tests" / "conftest.py").is_file()
@@ -1011,8 +1021,8 @@ def test_release_documents_advertise_forty_one_suites_and_the_v2_4_seal() -> Non
     runbook = (ROOT / "RUNBOOK.md").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-    assert "44 suites" in runbook
-    assert "44 suites" in readme
+    assert "45 suites" in runbook
+    assert "45 suites" in readme
     assert "v4.4.0-V2.4" in runbook
     assert "v4.3.0-V2.3" in runbook
     assert SUITE_NAME in runbook

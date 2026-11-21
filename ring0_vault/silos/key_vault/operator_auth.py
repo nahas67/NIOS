@@ -44,6 +44,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 __all__ = [
+    "DEFAULT_CLIENT_ID",
+    "MAX_LOCKOUT_BUCKETS",
     "NONE_TIER",
     "PAPER_TIER",
     "LIVE_TIER",
@@ -85,10 +87,20 @@ MAX_PIN_LEN = 12
 #: ``FAILURE_WINDOW_S`` lock the door for ``BASE_LOCKOUT_S`` (doubling for every
 #: further failure up to ``MAX_LOCKOUT_S``).  A successful authentication, a
 #: factory reset or a test-fixture reset clears the counter.
+#:
+#: ``P0-6``: the counter is **bucketed** per ``(username, client_id)``.  A single
+#: global counter was a denial-of-service primitive: five wrong passwords from an
+#: attacker (with any username) locked the real operator out of their own install
+#: for an hour.  The bucket key includes the caller's transport identity, so an
+#: attacker only ever locks itself out.
 MAX_FAILED_ATTEMPTS = 5
 FAILURE_WINDOW_S = 15 * 60
 BASE_LOCKOUT_S = 60.0
 MAX_LOCKOUT_S = 60 * 60.0
+#: Bounded LRU width of the bucket table (persisted in the vault record).
+MAX_LOCKOUT_BUCKETS = 64
+#: The bucket key used by direct, non-HTTP callers (tests, CLI, Ring 3 in-process).
+DEFAULT_CLIENT_ID = "local"
 
 _VAULT_ENV = "NIOS_OPERATOR_AUTH_DIR"
 _DEFAULT_VAULT = Path(__file__).resolve().parent / ".secrets"
@@ -228,6 +240,7 @@ class OperatorAuth:
         failure_window_s: float = FAILURE_WINDOW_S,
         base_lockout_s: float = BASE_LOCKOUT_S,
         max_lockout_s: float = MAX_LOCKOUT_S,
+        max_lockout_buckets: int = MAX_LOCKOUT_BUCKETS,
     ) -> None:
         root = (
             Path(vault_dir)
@@ -242,6 +255,11 @@ class OperatorAuth:
         self.failure_window_s = max(1.0, float(failure_window_s))
         self.base_lockout_s = max(1.0, float(base_lockout_s))
         self.max_lockout_s = max(self.base_lockout_s, float(max_lockout_s))
+        #: ``P0-6``: the failed-attempt counter is keyed per
+        #: ``(username, client_id)`` bucket, so one hostile caller cannot shut
+        #: the only legitimate operator out of the install.  Bounded so a spray
+        #: of forged usernames cannot grow the vault record without limit.
+        self.max_lockout_buckets = max(1, int(max_lockout_buckets))
 
     # -- paths -------------------------------------------------------------
     @property
@@ -277,30 +295,108 @@ class OperatorAuth:
         return self.initialized()
 
     # -- brute-force lockout ----------------------------------------------
-    def lockout_state(self) -> dict[str, Any]:
-        """Read-only view of the persisted lockout counter."""
+    @staticmethod
+    def _bucket_key(username: str, client_id: str) -> str:
+        """The persisted key for one ``(username, client)`` lockout bucket."""
+
+        user = str(username or "").strip().lower() or "*"
+        client = str(client_id or "").strip().lower() or DEFAULT_CLIENT_ID
+        # The separator cannot appear in either half after stripping, and the
+        # value is only ever used as a JSON object key (never a filesystem path).
+        return f"{user}|{client}"
+
+    @staticmethod
+    def _empty_bucket() -> dict[str, Any]:
+        return {"failures": 0, "first_ns": 0, "locked_until_ns": 0, "last_ns": 0}
+
+    @staticmethod
+    def _buckets_of(record: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        raw = record.get("lockout_buckets")
+        buckets: dict[str, dict[str, Any]] = {}
+        if isinstance(raw, Mapping):
+            for key, value in raw.items():
+                if isinstance(value, Mapping):
+                    buckets[str(key)] = {
+                        "failures": int(value.get("failures", 0) or 0),
+                        "first_ns": int(value.get("first_ns", 0) or 0),
+                        "locked_until_ns": int(value.get("locked_until_ns", 0) or 0),
+                        "last_ns": int(value.get("last_ns", 0) or 0),
+                    }
+        elif isinstance(record.get("lockout"), Mapping):
+            # A pre-``P0-6`` vault carries one global counter.  Adopt it as the
+            # default bucket so an upgrade cannot silently reset a live lockout.
+            legacy = dict(record.get("lockout") or {})
+            if legacy:
+                buckets[DEFAULT_CLIENT_ID] = {
+                    "failures": int(legacy.get("failures", 0) or 0),
+                    "first_ns": int(legacy.get("first_ns", 0) or 0),
+                    "locked_until_ns": int(legacy.get("locked_until_ns", 0) or 0),
+                    "last_ns": int(legacy.get("first_ns", 0) or 0),
+                }
+        return buckets
+
+    def _view(self, state: Mapping[str, Any]) -> dict[str, Any]:
+        now = int(self._now_ns())
+        until = int(state.get("locked_until_ns", 0) or 0)
+        return {
+            "failures": int(state.get("failures", 0) or 0),
+            "first_failure_ns": int(state.get("first_ns", 0) or 0),
+            "locked_until_ns": until,
+            "locked": until > now,
+            "retry_after_s": (
+                max(0, math.ceil((until - now) / 1_000_000_000)) if until > now else 0
+            ),
+            "max_failed_attempts": self.max_failed_attempts,
+            "failure_window_s": self.failure_window_s,
+        }
+
+    def lockout_state(
+        self,
+        client_id: str = DEFAULT_CLIENT_ID,
+        *,
+        username: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only view of the lockout counters.
+
+        With ``username`` the exact ``(username, client_id)`` bucket is reported.
+        Without it the *worst* bucket is reported (highest failure count, then
+        the latest lockout) plus ``buckets``/``max_buckets``, so a health view
+        never claims "unlocked" while some caller is still shut out.
+        """
+
         with self._lock:
             record = self._load()
-            state = dict((record or {}).get("lockout") or {})
-            now = int(self._now_ns())
-            until = int(state.get("locked_until_ns", 0) or 0)
-            return {
-                "failures": int(state.get("failures", 0) or 0),
-                "first_failure_ns": int(state.get("first_ns", 0) or 0),
-                "locked_until_ns": until,
-                "locked": until > now,
-                "retry_after_s": (
-                    max(0, math.ceil((until - now) / 1_000_000_000))
-                    if until > now
-                    else 0
+            buckets = self._buckets_of(record or {})
+            if username is not None:
+                state = buckets.get(self._bucket_key(username, client_id))
+                view = self._view(state or self._empty_bucket())
+                view["bucket"] = self._bucket_key(username, client_id)
+                view["buckets"] = len(buckets)
+                view["max_buckets"] = self.max_lockout_buckets
+                return view
+            if not buckets:
+                view = self._view(self._empty_bucket())
+                view["buckets"] = 0
+                view["max_buckets"] = self.max_lockout_buckets
+                return view
+            key, state = max(
+                buckets.items(),
+                key=lambda item: (
+                    int(item[1].get("failures", 0) or 0),
+                    int(item[1].get("locked_until_ns", 0) or 0),
                 ),
-                "max_failed_attempts": self.max_failed_attempts,
-                "failure_window_s": self.failure_window_s,
-            }
+            )
+            view = self._view(state)
+            view["bucket"] = key
+            view["buckets"] = len(buckets)
+            view["max_buckets"] = self.max_lockout_buckets
+            return view
 
-    def _check_lockout(self, record: Mapping[str, Any]) -> None:
-        """Raise :class:`OperatorAuthLocked` while the door is shut."""
-        state = dict(record.get("lockout") or {})
+    def _check_lockout(self, record: Mapping[str, Any], key: str) -> None:
+        """Raise :class:`OperatorAuthLocked` while *this bucket* is shut."""
+
+        buckets = self._buckets_of(record)
+        state = buckets.get(str(key))
         if not state:
             return
         now = int(self._now_ns())
@@ -314,37 +410,67 @@ class OperatorAuth:
         window_ns = int(self.failure_window_s * 1_000_000_000)
         if until and now - until > window_ns and now - first > window_ns:
             # A long-expired lock starts a fresh window on the next attempt.
-            self._write_lockout(record, {"failures": 0, "first_ns": 0, "locked_until_ns": 0})
+            buckets[str(key)] = dict(self._empty_bucket(), last_ns=now)
+            self._write_buckets(record, buckets)
 
-    def _register_failure(self, record: Mapping[str, Any]) -> None:
-        """Persist one failed attempt and arm the exponential lockout."""
+    def _register_failure(self, record: Mapping[str, Any], key: str) -> None:
+        """Persist one failed attempt against *this bucket* and arm its lockout."""
+
         now = int(self._now_ns())
-        state = dict(record.get("lockout") or {})
+        buckets = self._buckets_of(record)
+        state = dict(buckets.get(str(key)) or self._empty_bucket())
         window_ns = int(self.failure_window_s * 1_000_000_000)
         first = int(state.get("first_ns", 0) or 0)
         if not first or now - first > window_ns:
-            state = {"failures": 0, "first_ns": now, "locked_until_ns": 0}
+            state = self._empty_bucket()
+            state["first_ns"] = now
         failures = int(state.get("failures", 0) or 0) + 1
         state["failures"] = failures
-        state.setdefault("first_ns", now)
+        state["first_ns"] = int(state.get("first_ns") or now)
+        state["last_ns"] = now
         if failures >= self.max_failed_attempts:
             exponent = min(failures - self.max_failed_attempts, 6)
             lock_s = min(self.base_lockout_s * (2**exponent), self.max_lockout_s)
             state["locked_until_ns"] = now + int(lock_s * 1_000_000_000)
-        self._write_lockout(record, state)
+        buckets[str(key)] = state
+        self._write_buckets(record, buckets)
 
-    def _clear_failures(self, record: Mapping[str, Any]) -> None:
-        state = dict(record.get("lockout") or {})
+    def _clear_failures(self, record: Mapping[str, Any], key: str) -> None:
+        """Clear one bucket's counter (a successful authentication)."""
+
+        buckets = self._buckets_of(record)
+        state = buckets.get(str(key))
+        if state is None:
+            return
         if state.get("failures") or state.get("locked_until_ns"):
-            self._write_lockout(
-                record, {"failures": 0, "first_ns": 0, "locked_until_ns": 0}
-            )
+            buckets.pop(str(key), None)
+            self._write_buckets(record, buckets)
 
-    def _write_lockout(
-        self, record: Mapping[str, Any], state: Mapping[str, Any]
+    def _write_buckets(
+        self, record: Mapping[str, Any], buckets: Mapping[str, Mapping[str, Any]]
     ) -> None:
+        """Persist the bucket table, bounded to the most recently active keys."""
+
+        ordered = sorted(
+            ((str(key), dict(value)) for key, value in buckets.items()),
+            key=lambda item: int(item[1].get("last_ns", 0) or 0),
+            reverse=True,
+        )[: self.max_lockout_buckets]
         payload = dict(record)
-        payload["lockout"] = dict(state)
+        payload["lockout_buckets"] = {key: value for key, value in ordered}
+        # Legacy mirror: the aggregate worst bucket, so any pre-``P0-6`` reader
+        # (and ``OperatorAuth.status()``) still sees a truthful counter.
+        if ordered:
+            _key, worst = max(
+                ordered,
+                key=lambda item: (
+                    int(item[1].get("failures", 0) or 0),
+                    int(item[1].get("locked_until_ns", 0) or 0),
+                ),
+            )
+            payload["lockout"] = dict(worst)
+        else:
+            payload["lockout"] = self._empty_bucket()
         payload["updated_ns"] = int(self._now_ns())
         try:
             _atomic_write(self._path, payload)
@@ -402,6 +528,8 @@ class OperatorAuth:
                 "session_key": _b64e(secrets.token_bytes(32)),
                 "created_ns": stamp,
                 "updated_ns": stamp,
+                "lockout_buckets": {},
+                "lockout": self._empty_bucket(),
             }
             _atomic_write(self._path, record)
             self._revoked.clear()
@@ -430,27 +558,45 @@ class OperatorAuth:
         expected = _b64d(str(stored.get("hash", "")))
         return bool(hmac.compare_digest(_derive_pbkdf2(pin, salt), expected))
 
-    def login_operator(self, username: str, password: str) -> OperatorSession:
+    def login_operator(
+        self,
+        username: str,
+        password: str,
+        *,
+        client_id: str = DEFAULT_CLIENT_ID,
+    ) -> OperatorSession:
         with self._lock:
             record = self._load()
             if record is None:
                 raise OperatorAuthFailed("no operator registered")
-            self._check_lockout(record)
+            key = self._bucket_key(username, client_id)
+            self._check_lockout(record, key)
             if not self._verify_password(record, username, password):
-                self._register_failure(record)
+                self._register_failure(record, key)
                 raise OperatorAuthFailed("invalid credentials")
-            self._clear_failures(record)
+            self._clear_failures(record, key)
             return self._issue(record, PAPER_TIER)
 
-    def login_paper(self, username: str, password: str) -> OperatorSession:
+    def login_paper(
+        self,
+        username: str,
+        password: str,
+        *,
+        client_id: str = DEFAULT_CLIENT_ID,
+    ) -> OperatorSession:
         """``POST /api/v2/auth/login/paper`` -- a 12 h PAPER session."""
-        session = self.login_operator(username, password)
+        session = self.login_operator(username, password, client_id=client_id)
         if session.tier != PAPER_TIER:  # pragma: no cover - defensive
             raise OperatorAuthFailed("invalid tier")
         return session
 
     def login_live(
-        self, username: str, password: str, live_pin: str
+        self,
+        username: str,
+        password: str,
+        live_pin: str,
+        *,
+        client_id: str = DEFAULT_CLIENT_ID,
     ) -> OperatorSession:
         """``POST /api/v2/auth/login/live`` -- one atomic three-factor login.
 
@@ -474,30 +620,38 @@ class OperatorAuth:
             record = self._load()
             if record is None:
                 raise OperatorAuthFailed("no operator registered")
-            self._check_lockout(record)
+            key = self._bucket_key(username, client_id)
+            self._check_lockout(record, key)
             password_ok = self._verify_password(record, username, password)
             pin_ok = self._verify_pin(record, pin)
             if not password_ok:
-                self._register_failure(record)
+                self._register_failure(record, key)
                 raise OperatorAuthFailed("invalid credentials")
             if not pin_ok:
-                self._register_failure(record)
+                self._register_failure(record, key)
                 raise LivePinRejected("live PIN rejected")
-            self._clear_failures(record)
+            self._clear_failures(record, key)
             return self._issue(record, LIVE_TIER)
 
     # -- elevation ---------------------------------------------------------
-    def elevate_to_live(self, session_token: str, live_pin: str) -> OperatorSession:
+    def elevate_to_live(
+        self,
+        session_token: str,
+        live_pin: str,
+        *,
+        client_id: str = DEFAULT_CLIENT_ID,
+    ) -> OperatorSession:
         with self._lock:
-            self.decode_session(session_token)
+            claims = self.decode_session(session_token)
             record = self._load()
             if record is None:  # pragma: no cover - token implies a record
                 raise OperatorAuthFailed("no operator registered")
-            self._check_lockout(record)
+            key = self._bucket_key(str(claims.get("u") or ""), client_id)
+            self._check_lockout(record, key)
             if not self._verify_pin(record, live_pin):
-                self._register_failure(record)
+                self._register_failure(record, key)
                 raise LivePinRejected("live PIN rejected")
-            self._clear_failures(record)
+            self._clear_failures(record, key)
             # The PAPER token is single-use for elevation: revoke it so a
             # replayed cookie can never mint a second LIVE session.
             self._revoked.add(str(session_token))
@@ -599,7 +753,11 @@ class OperatorAuth:
             }
 
     def verify_reset_credentials(
-        self, password: str | None, live_pin: str | None
+        self,
+        password: str | None,
+        live_pin: str | None,
+        *,
+        client_id: str = DEFAULT_CLIENT_ID,
     ) -> bool:
         """Demand BOTH factors before a factory reset may delete the vault.
 
@@ -623,7 +781,8 @@ class OperatorAuth:
             record = self._load()
             if record is None:
                 return False
-            self._check_lockout(record)
+            key = self._bucket_key(str(record.get("username", "")), client_id)
+            self._check_lockout(record, key)
             secret = str(password or "")
             pin = str(live_pin or "").strip()
             if not secret or not pin:
@@ -641,9 +800,9 @@ class OperatorAuth:
             pw_ok = hmac.compare_digest(_derive_scrypt(secret, pw_salt), pw_expected)
             pin_ok = hmac.compare_digest(_derive_pbkdf2(pin, pin_salt), pin_expected)
             if not (pw_ok and pin_ok):
-                self._register_failure(record)
+                self._register_failure(record, key)
                 raise ResetCredentialsRejected("password or live PIN rejected")
-            self._clear_failures(record)
+            self._clear_failures(record, key)
             return True
 
     def reset_operator_workspace(

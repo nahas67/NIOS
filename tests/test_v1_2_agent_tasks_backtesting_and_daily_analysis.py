@@ -891,7 +891,7 @@ def test_gate4_terminal_document_is_built() -> None:
     assert index_html.exists(), "the headless document is missing"
     text = index_html.read_text(encoding="utf-8")
     assert "nios-release" in text
-    assert "v4.8.1-V2.8" in text
+    assert "v4.8.2-V2.8" in text
     assert "<script" not in text.lower()
     assert "/assets/" not in text
     assert not (UI_ROOT / "src").exists()
