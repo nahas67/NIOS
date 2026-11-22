@@ -1168,12 +1168,66 @@ def run_server(
 
     runtime = build_runtime(workspace, clean_slate=wipe, ledger_path=ledger_file)
 
+    # V2.8 Pass 3 (P0-13 runtime): a graceful stop must be bounded and must always
+    # release Ring 0 state.  Three things change here:
+    #
+    # * ``timeout_graceful_shutdown=5`` replaces uvicorn's unbounded default, so a
+    #   client that holds an SSE connection open forever can no longer keep the
+    #   process alive indefinitely.
+    # * ``Server.install_signal_handlers`` is neutralised and our own SIGINT /
+    #   SIGTERM / SIGBREAK handler is installed instead.  uvicorn's handler only
+    #   flips ``should_exit``; ours additionally raises the control plane's
+    #   shutdown flag *first*, which is what lets every SSE generator break out
+    #   of its loop before the drain window starts.
+    # * ``runtime.close()`` runs in ``finally`` for every path, and the launcher
+    #   returns 0 on a clean signal-driven stop (never a non-zero failure code).
+    import contextlib
+    import signal
+
+    app = fastapi_app(runtime, fail_closed_before_setup=True)
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=resolved,
+        log_level="info",
+        timeout_graceful_shutdown=5,
+    )
+    server = uvicorn.Server(config)
+
+    def _request_graceful_exit(_signum: int, _frame: Any) -> None:
+        with contextlib.suppress(Exception):
+            runtime.control.request_shutdown()
+        server.should_exit = True
+
+    # uvicorn's own ``capture_signals`` would overwrite SIGINT/SIGTERM here and
+    # lose the SSE drain hook, so this documented hook is made a no-op and the
+    # handlers below own the whole stop sequence.
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+    installed_signals: list[int] = []
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        signum = getattr(signal, name, None)
+        if signum is None:  # SIGBREAK is Windows-only
+            continue
+        try:
+            signal.signal(signum, _request_graceful_exit)
+        except (ValueError, OSError):  # pragma: no cover - non-main thread
+            continue
+        installed_signals.append(int(signum))
+
+    exit_code = 0
     try:
-        app = fastapi_app(runtime, fail_closed_before_setup=True)
-        uvicorn.run(app, host=host, port=resolved, log_level="info")
+        server.run()
+    except KeyboardInterrupt:  # pragma: no cover - console Ctrl-C before the handler
+        with contextlib.suppress(Exception):
+            runtime.control.request_shutdown()
+        exit_code = 0
     finally:
+        for signum in installed_signals:
+            with contextlib.suppress(Exception):
+                signal.signal(signum, signal.SIG_DFL)
         runtime.close()
-    return 0
+    return exit_code
 
 
 def run_role(

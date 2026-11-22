@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-RELEASE = "v4.8.2-V2.8"
+RELEASE = "v4.8.3-V2.8"
 UNITS = 1_000_000
 OPERATOR = {"username": "sovereign", "password": "correct-horse-battery", "live_pin": "7314"}
 

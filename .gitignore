@@ -33,6 +33,8 @@ node_modules/
 data/
 *.log
 .nios/
+# Operator credential + session custody (TOTP seed, scrypt/PBKDF2 verifier)
+operator_vault/
 .env
 .env.*
 

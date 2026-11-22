@@ -1,48 +1,52 @@
-# NIOS Core v3.0 production image -- React 19 bundle + Python 3.12 runtime.
-# Build:  docker build -f docker/Dockerfile -t nios-core:3.0.0 .
-FROM node:24-alpine AS ui
-WORKDIR /ui
-COPY ring3_cockpit/ui/openalgo_shell/package.json ring3_cockpit/ui/openalgo_shell/package-lock.json ./
-RUN npm ci --no-audit --no-fund
-COPY ring3_cockpit/ui/openalgo_shell/ ./
-RUN npm run build
+# NIOS Core -- pure headless backend image (v4.8.3-V2.8).
+#
+# There is no UI build stage and no JavaScript runtime: the React cockpit was
+# removed in V2.8 and Ring 3 now serves JSON + SSE only
+# (ring3_cockpit/gateway/).
+#
+# Build:  docker build -f docker/Dockerfile -t nios-core:4.8.3 .
+FROM python:3.12-slim
 
-FROM python:3.12-slim AS runtime
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    NUMBA_CACHE_DIR=/tmp/numba \
-    NIOS_HOST=0.0.0.0 \
-    NIOS_PORT=8000
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV NIOS_DATA_DIR=/var/lib/nios
+ENV PYTHONPATH=/app
+
 WORKDIR /app
 
-# Runtime stack per AGENTS.md section 9: FastAPI, DuckDB, Polars/Numba, NATS.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir \
-        "fastapi>=0.115" \
-        "uvicorn[standard]>=0.30" \
-        "pydantic>=2.8" \
-        "numpy>=1.26" \
-        "polars>=1.0" \
-        "duckdb>=1.0" \
-        "numba>=0.60" \
-        "pandas>=2.2" \
-        "scipy>=1.13" \
-        "httpx>=0.27" \
-        "PyYAML>=6.0"
+# Runtime dependencies first, alone, so an application-only change reuses the
+# pip layer.  Every pin comes from requirements.lock.txt; there is no ad-hoc
+# "install and hope" list in this file.
+COPY requirements.lock.txt ./requirements.lock.txt
+RUN pip install --no-cache-dir -r requirements.lock.txt
 
-COPY . /app
-COPY --from=ui /ui/dist /app/ring3_cockpit/ui/openalgo_shell/dist
+# Non-root runtime identity.  /var/lib/nios is the one writable state root
+# (durable journal, IBOR sqlite, alerts, operator credential) and is mounted as
+# a volume by compose; the rest of the filesystem may stay read-only.
+RUN groupadd --gid 10001 nios \
+    && useradd --uid 10001 --gid nios --no-create-home --shell /usr/sbin/nologin nios \
+    && mkdir -p /var/lib/nios \
+    && chown -R nios:nios /var/lib/nios
 
-# Non-root runtime user; /dev/shm and the ring0 volume are mounted by compose.
-RUN useradd --create-home --uid 10001 nios \
-    && chown -R nios:nios /app
+# Production backend code only.  tests/, data/, specs/ and .git/ are excluded
+# both here and in .dockerignore.
+COPY --chown=nios:nios core/ ./core/
+COPY --chown=nios:nios ring0_vault/ ./ring0_vault/
+COPY --chown=nios:nios ring1_spinal/ ./ring1_spinal/
+COPY --chown=nios:nios ring2_brain/ ./ring2_brain/
+COPY --chown=nios:nios ring3_cockpit/ ./ring3_cockpit/
+COPY --chown=nios:nios scripts/ ./scripts/
+COPY --chown=nios:nios NIOS_Core_architecture.json ./
+COPY --chown=nios:nios pyproject.toml ./
+COPY --chown=nios:nios README.md ./
+COPY --chown=nios:nios RUNBOOK.md ./
+
 USER nios
 
-EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=5 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v2/cockpit/health', timeout=3)"
+EXPOSE 8001
 
-CMD ["python", "scripts/run_nios.py", "--host", "0.0.0.0", "--port", "8000"]
+# A degraded gateway answers 503.  urlopen raises on any non-2xx, so the probe
+# fails exactly when the control plane reports itself unhealthy.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8001/api/v2/cockpit/health', timeout=4); sys.exit(0 if r.status==200 else 1)"
+
+CMD ["python", "scripts/run_nios.py", "--port", "8001"]

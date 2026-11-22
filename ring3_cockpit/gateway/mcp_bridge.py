@@ -665,14 +665,31 @@ class MCPBridge:
         @app.get("/api/v2/mcp/sse")
         def sse() -> StreamingResponse:
             async def body():
-                yield (
-                    "event: endpoint\n"
-                    "data: /api/v2/mcp/messages\n\n"
-                )
-                yield (
-                    "event: tools\n"
-                    f"data: {json.dumps(self.list_tools())}\n\n"
-                )
+                # V2.8 Pass 3: this SSE transport is counted exactly like
+                # ``/api/v2/stream`` and ``/api/v2/cockpit/stream``, so
+                # ``control.active_streams()`` can never report 0 while a client
+                # is mid-handshake on the MCP channel.
+                holder = getattr(self, "control", None)
+                lock = getattr(holder, "_stream_lock", None)
+                counted = lock is not None and holder is not None
+                if counted:
+                    with lock:
+                        holder._active_streams = int(holder._active_streams) + 1
+                try:
+                    yield (
+                        "event: endpoint\n"
+                        "data: /api/v2/mcp/messages\n\n"
+                    )
+                    yield (
+                        "event: tools\n"
+                        f"data: {json.dumps(self.list_tools())}\n\n"
+                    )
+                finally:
+                    if counted:
+                        with lock:
+                            holder._active_streams = max(
+                                0, int(holder._active_streams) - 1
+                            )
 
             return StreamingResponse(body(), media_type="text/event-stream")
 

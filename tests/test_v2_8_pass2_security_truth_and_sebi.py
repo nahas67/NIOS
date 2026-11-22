@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-RELEASE = "v4.8.2-V2.8"
+RELEASE = "v4.8.3-V2.8"
 SILO = "INDIA_ZERODHA_DHAN"
 OPERATOR = {
     "username": "suite45.operator",
@@ -933,7 +933,7 @@ def test_p0_10_launcher_defaults_to_loopback_only() -> None:
 
 
 def test_suite45_release_marker_and_headless_purity() -> None:
-    """The shipped markers say ``v4.8.2-V2.8`` and the tree is still headless."""
+    """The shipped markers say ``v4.8.3-V2.8`` and the tree is still headless."""
 
     import json
 

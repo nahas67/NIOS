@@ -1,13 +1,19 @@
-# NIOS Core v3.0 -- 4-ring network-segmented production topology.
+# NIOS Core -- 4-ring network-segmented production topology (v4.8.3-V2.8).
+#
+# Pure headless backend: there is no UI build stage, no Node runtime and no
+# cockpit bundle.  Ring 3 serves JSON + SSE only.
 #
 # Segmentation contract (sec_004):
 #   ring0-vault  : ring0-net only. The only ring that holds broker keys/signers.
 #   ring1-spinal : ring0-net + ring1-net. Pinned CPUs, large /dev/shm.
 #   ring2-brain  : ring1-net + ring2-net. NO ring0-net -> no broker sockets.
-#   ring3-cockpit: ring2-net + ring3-net. Public 8000/tcp, no broker network.
+#   ring3-cockpit: ring2-net + ring3-net. Public 8001/tcp, no broker network.
 #
 # A ring-2 container can reach the lease bridge and NATS spine but cannot route
 # to the Ring 0 signer or any broker adapter network.
+#
+# Every service runs with a read-only root filesystem, so each one mounts the
+# writable `nios_data` volume at /var/lib/nios and keeps /tmp on tmpfs.
 
 name: nios-core
 
@@ -15,7 +21,7 @@ x-nios-common: &nios-common
   build:
     context: .
     dockerfile: docker/Dockerfile
-  image: nios-core:3.0.0
+  image: nios-core:4.8.3
   restart: unless-stopped
   read_only: true
   security_opt:
@@ -38,18 +44,19 @@ services:
     environment:
       NIOS_RING: "0"
       NIOS_MODE: "PAPER"
+      NIOS_DATA_DIR: "/var/lib/nios"
       NIOS_KEY_VAULT: "/var/lib/nios/keys"
     networks:
       - ring0-net
     volumes:
-      - ring0-state:/var/lib/nios
+      - nios_data:/var/lib/nios
     healthcheck:
       test:
         [
           "CMD",
           "python",
           "-c",
-          "from core.orchestrator import NIOSCoreOrchestrator; print('ring0-ok')",
+          "import ring0_vault, os; os.makedirs('/var/lib/nios', exist_ok=True); open('/var/lib/nios/.probe','w').close(); os.remove('/var/lib/nios/.probe')",
         ]
       interval: 30s
       timeout: 10s
@@ -63,6 +70,7 @@ services:
     environment:
       NIOS_RING: "1"
       NIOS_MODE: "PAPER"
+      NIOS_DATA_DIR: "/var/lib/nios"
       NIOS_SHM_LEASES: "shm://nios-active-leases"
       NIOS_SHM_KILL_LATCH: "shm://nios-global-kill-latch"
     # sec_004 / sec_010: deterministic pinned cores, never share with Ring 2.
@@ -76,6 +84,7 @@ services:
       - ring0-net
       - ring1-net
     volumes:
+      - nios_data:/var/lib/nios
       - type: tmpfs
         target: /dev/shm
         tmpfs:
@@ -89,7 +98,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "from core.shm_ipc import LeaseTableSHM; print('ring1-ok')",
+          "import ring1_spinal, os; os.makedirs('/var/lib/nios', exist_ok=True); open('/var/lib/nios/.probe','w').close(); os.remove('/var/lib/nios/.probe')",
         ]
       interval: 30s
       timeout: 10s
@@ -102,6 +111,7 @@ services:
     command: ["python", "scripts/run_nios.py", "--role", "ring2-brain"]
     environment:
       NIOS_RING: "2"
+      NIOS_DATA_DIR: "/var/lib/nios"
       # Auditable air-gap: Ring 2 has no broker credentials and no exchange
       # sockets. It can only emit unsigned, SHA-256-committed proposals.
       NIOS_AIR_GAP: "broker-keys,exchange-sockets,broker-order-placement"
@@ -110,6 +120,8 @@ services:
       # Deliberately no ring0-net: Ring 2 cannot route to the signer.
       - ring1-net
       - ring2-net
+    volumes:
+      - nios_data:/var/lib/nios
     depends_on:
       ring1-spinal:
         condition: service_started
@@ -119,7 +131,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "from ring2_brain.forge.alpha_forge import NocturnalAlphaForge; print('ring2-ok')",
+          "import ring2_brain, os; os.makedirs('/var/lib/nios', exist_ok=True); open('/var/lib/nios/.probe','w').close(); os.remove('/var/lib/nios/.probe')",
         ]
       interval: 30s
       timeout: 10s
@@ -129,32 +141,40 @@ services:
   ring3-cockpit:
     <<: *nios-common
     container_name: nios-ring3-cockpit
-    command: ["python", "scripts/run_nios.py", "--host", "0.0.0.0", "--port", "8000"]
+    # A non-loopback bind needs --allow-remote *and* an operator credential
+    # already present in /var/lib/nios (POST /api/v2/auth/setup on loopback);
+    # without both, scripts/run_nios.py refuses to publish the control plane.
+    command: ["python", "scripts/run_nios.py", "--port", "8001", "--allow-remote"]
     environment:
       NIOS_RING: "3"
+      NIOS_DATA_DIR: "/var/lib/nios"
       NIOS_HOST: "0.0.0.0"
-      NIOS_PORT: "8000"
+      NIOS_PORT: "8001"
       NIOS_LLM_DAILY_BUDGET_USD: "3.10"
     ports:
-      - "8000:8000"
+      - "8001:8001"
     networks:
       - ring2-net
       - ring3-net
+    volumes:
+      - nios_data:/var/lib/nios
     depends_on:
       ring2-brain:
         condition: service_started
     healthcheck:
+      # Real HTTP probe: a degraded control plane answers 503 and urlopen
+      # raises on any non-2xx, so the container is reported unhealthy.
       test:
         [
           "CMD",
           "python",
           "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v2/cockpit/health', timeout=3)",
+          "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8001/api/v2/cockpit/health', timeout=4); sys.exit(0 if r.status==200 else 1)",
         ]
       interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
 networks:
   ring0-net:
@@ -167,4 +187,4 @@ networks:
     driver: bridge
 
 volumes:
-  ring0-state:
+  nios_data:

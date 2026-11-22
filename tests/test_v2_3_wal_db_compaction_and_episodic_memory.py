@@ -2089,7 +2089,7 @@ def test_ring2_memory_never_imports_ring0_signing_or_socket_modules() -> None:
 
 def test_suite39_belongs_to_the_forty_suite_release() -> None:
     suites = sorted(path.name for path in (ROOT / "tests").glob("test_*.py"))
-    assert len(suites) == 45, suites
+    assert len(suites) == 46, suites
     assert SUITE_NAME in suites
     assert "test_v2_3_telemetry_closure_and_ui_split.py" in suites
     assert (ROOT / "tests" / "conftest.py").is_file()
@@ -2098,6 +2098,6 @@ def test_suite39_belongs_to_the_forty_suite_release() -> None:
 def test_release_documents_advertise_forty_suites() -> None:
     runbook = (ROOT / "RUNBOOK.md").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "45 suites" in runbook
-    assert "45 suites" in readme
+    assert "46 suites" in runbook
+    assert "46 suites" in readme
     assert "v4.3.0-V2.3" in runbook

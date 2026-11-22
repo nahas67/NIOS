@@ -50,6 +50,9 @@ import json
 import math
 import os
 import re
+import shutil
+import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -523,6 +526,129 @@ def _stable_int(low: int, high: int, *parts: Any) -> int:
         return int(low)
     span = int(high) - int(low) + 1
     return int(low) + int(_stable_unit(*parts) * span) % span
+
+
+#: ``P0-13``: the real free-space floor below which Ring 3 reports DEGRADED.
+#: Sixteen mebibytes is far too small for a WAL checkpoint on a busy day, so the
+#: floor is a real 64 MiB -- large enough to never trip on a healthy host and
+#: small enough to trip long before a write actually fails.
+READINESS_DISK_FLOOR_BYTES: int = 64 * 1024 * 1024
+
+#: ``P0-13``: an absolute Windows path (``C:\Users\...`` or a UNC share) or a
+#: POSIX user-home path.  An HTTP ``detail`` must never echo either.
+_ABSOLUTE_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\)[^\s'\"<>|\r\n]*"
+    r"|/(?:home|Users|root)/[^\s'\"]*"
+)
+
+
+def _redact_paths(text: Any, *, limit: int = 400) -> str:
+    """Strip absolute filesystem paths from an error string, then bound it.
+
+    A ``sqlite3`` / ``FileNotFoundError`` message routinely embeds the operator's
+    home directory.  That is an infrastructure disclosure, not an API contract,
+    so every HTTP ``detail`` that quotes an exception is funnelled through here.
+    """
+
+    cleaned = _ABSOLUTE_PATH_RE.sub("<path>", str(text))
+    return cleaned if len(cleaned) <= limit else cleaned[:limit] + "..."
+
+
+def _public_error_detail(label: str, exc: BaseException) -> str:
+    """A structured, leak-free ``HTTPException.detail`` for a 5xx.
+
+    The shape is stable and machine-readable -- ``<label> [<ExceptionClass>]:
+    <redacted message>`` -- so an operator can grep it, while a raw traceback and
+    a local Windows path can never reach the client.
+    """
+
+    return f"{label} [{type(exc).__name__}]: {_redact_paths(exc)}"
+
+
+def _sqlite_select_ok(connection: Any) -> bool:
+    """One non-destructive liveness probe on an open SQLite handle."""
+
+    if connection is None:
+        return False
+    try:
+        row = connection.execute("SELECT 1").fetchone()
+    except Exception:  # noqa: BLE001 - a closed/corrupt handle is the answer
+        return False
+    if row is None:
+        return False
+    try:
+        return int(row[0]) == 1
+    except (TypeError, ValueError, IndexError):  # pragma: no cover - defensive
+        return True
+
+
+def _sqlite_integrity_ok(connection: Any) -> bool:
+    """``PRAGMA integrity_check`` -- the honest answer for a WAL database.
+
+    ``quick_check`` is deliberately not used: it skips the index-vs-table
+    comparison, which is exactly the corruption class that silently returns
+    wrong rows from a ledger.
+    """
+
+    if connection is None:
+        return False
+    try:
+        rows = connection.execute("PRAGMA integrity_check").fetchall()
+    except Exception:  # noqa: BLE001 - an unreadable database is not "ok"
+        return False
+    if not rows:  # pragma: no cover - SQLite always answers this pragma
+        return False
+    return all(str(row[0]).strip().lower() == "ok" for row in rows)
+
+
+def _dir_writable(directory: Path) -> tuple[bool, str]:
+    """Is ``directory`` (or its nearest existing ancestor) writable right now?
+
+    Two independent proofs, in order:
+
+    1. ``os.access(..., W_OK)`` on the nearest existing ancestor, so a
+       not-yet-created ``NIOS_DATA_DIR`` is judged on the parent it will be
+       created under instead of being reported unwritable merely because it is
+       absent.
+    2. A real create/write/unlink round-trip **inside** the directory when it
+       already exists.  The probe file is removed in a ``finally``, so a pristine
+       clean-slate install still holds zero files afterwards.  ``os.access``
+       alone is not trustworthy on Windows (an ACL-denied directory can still
+       report writable), which is why the round-trip is the deciding test.
+    """
+
+    target = Path(directory)
+    probe = target
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    if not probe.exists():
+        return False, "NO_EXISTING_ANCESTOR"
+    if not probe.is_dir():
+        return False, "NOT_A_DIRECTORY"
+    if not os.access(str(probe), os.W_OK):
+        return False, "NOT_WRITABLE"
+    if not target.exists():
+        # Nothing to round-trip into yet; the writable ancestor is the proof.
+        return True, "ANCESTOR_WRITABLE"
+    handle = None
+    path: str | None = None
+    try:
+        descriptor, path = tempfile.mkstemp(
+            prefix=".nios-readiness-", suffix=".probe", dir=str(target)
+        )
+        handle = os.fdopen(descriptor, "w", encoding="utf-8")
+        handle.write("ok")
+        handle.flush()
+        return True, "ROUND_TRIP_OK"
+    except OSError:
+        return False, "WRITE_PROBE_FAILED"
+    finally:
+        if handle is not None:
+            with contextlib.suppress(OSError):
+                handle.close()
+        if path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
 
 
 def _round_strike(value: float, step: float, precision: int) -> float:
@@ -1913,6 +2039,28 @@ class ControlPlane(V21ControlPlaneMixin):
         self._stream_lock = threading.RLock()
         self._active_streams = 0
         self._stream_frames_emitted = 0
+        # ------------------------------------------------------------------
+        # V2.8 Pass 3 (P0-13): cooperative shutdown.  A ``threading.Event`` --
+        # not an ``asyncio.Event`` -- because the flag is raised from the ASGI
+        # lifespan (the loop) *and* from a launcher signal handler / worker
+        # thread (not the loop), and because an ``asyncio.Event`` bound to one
+        # loop raises when a second loop (a fresh ``TestClient`` portal) awaits
+        # it.  Every SSE generator polls :meth:`shutdown_requested` between
+        # frames, so a graceful shutdown breaks all open streams in <= 50 ms
+        # instead of letting uvicorn wait out its whole graceful budget.
+        # ------------------------------------------------------------------
+        self._shutdown_event = threading.Event()
+        # V2.8 Pass 3: ``autopilot_paper_loop`` used to swallow a tick exception
+        # with a bare ``pass``.  A permanently failing tape then looked exactly
+        # like a quiet one.  The count and the redacted last error are published
+        # on ``autopilot_state()`` and raised as an ``AUTOPILOT_TICK_FAILED``
+        # alert; neither can change control flow (the tape must never die).
+        self._autopilot_errors: int = 0
+        self._last_autopilot_error: str | None = None
+        # V2.8 Pass 3: a failed kill-switch audit write was silently dropped, so
+        # a kill could report success while its audit trail was missing.
+        self._kill_audit_errors: int = 0
+        self._last_kill_audit_error: str | None = None
         # Phase 3 Step 3: the Ring 0 sandbox execution bridge.  Injected so tests
         # can supply a mock httpx transport, or built lazily on first use.
         self.testnet_bridge = testnet_bridge
@@ -2307,6 +2455,273 @@ class ControlPlane(V21ControlPlaneMixin):
             "timestamp_ns": time.time_ns(),
         }
 
+    # ------------------------------------------------------------------
+    # V2.8 Pass 3 (P0-13) -- honest readiness and cooperative shutdown
+    # ------------------------------------------------------------------
+    def request_shutdown(self) -> None:
+        """Ask every open SSE generator to stop before the next frame.
+
+        Called from the FastAPI lifespan's shutdown path (and from the launcher
+        signal handler).  Idempotent and callable from any thread.
+        """
+
+        self._shutdown_event.set()
+
+    def clear_shutdown(self) -> None:
+        """Re-arm the runtime (used by a fresh ``create_app`` lifespan start)."""
+
+        self._shutdown_event.clear()
+
+    def shutdown_requested(self) -> bool:
+        """``True`` once a shutdown has been requested."""
+
+        event = getattr(self, "_shutdown_event", None)
+        return bool(event is not None and event.is_set())
+
+    async def _sleep_or_shutdown(self, seconds: float) -> bool:
+        """Sleep for ``seconds`` but never longer than 50 ms per await.
+
+        Returns ``True`` when a shutdown was requested during the wait.  The
+        50 ms slice is what makes a graceful stop bounded: uvicorn can only wait
+        for an SSE response while its generator keeps yielding, so the generator
+        must notice the flag within one slice rather than one whole frame period
+        (``fps=1`` would otherwise take a full second).
+        """
+
+        remaining = max(0.0, float(seconds))
+        while True:
+            if self.shutdown_requested():
+                return True
+            if remaining <= 0.0:
+                return False
+            step = min(remaining, 0.05)
+            await asyncio.sleep(step)
+            remaining -= step
+
+    def _readiness_data_dir(self) -> Path:
+        """The directory whose writability and free space readiness reports.
+
+        Derived from the journal this control plane actually writes to, so a
+        ``NIOS_DATA_DIR`` override is honoured by construction instead of being
+        re-guessed from the environment.
+        """
+
+        override = getattr(self, "_readiness_data_dir_override", None)
+        if override:
+            return Path(str(override)).expanduser()
+        journal = getattr(self, "state_journal", None)
+        try:
+            raw = getattr(journal, "path", None)
+        except Exception:  # pragma: no cover - a stand-in journal may raise
+            raw = None
+        if raw:
+            return Path(os.fspath(raw)).expanduser().parent
+        env = os.environ.get("NIOS_DATA_DIR")
+        if env:
+            return Path(env).expanduser()
+        return Path.cwd() / "data"
+
+    def _readiness_checks(self) -> dict[str, Any]:
+        """The measured half of :meth:`readiness_report` (may raise; guarded)."""
+
+        checks: dict[str, bool] = {}
+        reasons: list[str] = []
+        detail: dict[str, Any] = {}
+
+        def _record(name: str, ok: bool, reason: str) -> None:
+            checks[name] = bool(ok)
+            if not ok:
+                reasons.append(reason)
+
+        # -- 1. journal / WAL persistence counters -------------------------
+        journal_errors = int(getattr(self, "persist_errors", 0) or 0)
+        last_persist = getattr(self, "last_persist_error", None)
+        detail["state_journal"] = {
+            "persist_errors": journal_errors,
+            "last_error": (
+                _redact_paths(last_persist) if last_persist not in (None, "") else None
+            ),
+        }
+        _record("state_journal", journal_errors == 0, "STATE_JOURNAL_PERSIST_ERRORS")
+
+        saga = getattr(self, "_profit_split_saga", None)
+        saga_errors = int(getattr(saga, "persist_errors", 0) or 0) if saga is not None else 0
+        saga_corrupt = bool(getattr(saga, "corrupt_journal_detected", False))
+        detail["saga_journal"] = {
+            "present": saga is not None,
+            "persist_errors": saga_errors,
+            "corrupt_journal_detected": saga_corrupt,
+        }
+        _record(
+            "saga_journal",
+            saga_errors == 0 and not saga_corrupt,
+            "SAGA_JOURNAL_UNHEALTHY",
+        )
+
+        center = getattr(self, "_alert_center", None)
+        alert_errors = (
+            int(getattr(center, "persist_errors", 0) or 0) if center is not None else 0
+        )
+        detail["alert_center"] = {
+            "present": center is not None,
+            "persist_errors": alert_errors,
+        }
+        _record("alert_center", alert_errors == 0, "ALERT_CENTER_PERSIST_ERRORS")
+
+        settings_store = getattr(self, "_runtime_settings_store", None)
+        settings_errors = (
+            int(getattr(settings_store, "persist_errors", 0) or 0)
+            if settings_store is not None
+            else 0
+        )
+        detail["runtime_settings"] = {
+            "present": settings_store is not None,
+            "persist_errors": settings_errors,
+        }
+        _record("runtime_settings", settings_errors == 0, "RUNTIME_SETTINGS_PERSIST_ERRORS")
+
+        # -- 2. WAL integrity ---------------------------------------------
+        # ``_store_for_read`` returns ``None`` when the journal has never been
+        # opened.  Reading ``.store`` instead would *create* the database, which
+        # would make a pristine clean-slate install dirty merely by being
+        # health-checked.
+        wal_status = "UNOPENED"
+        wal_ok = True
+        journal_mode = ""
+        store = None
+        reader = getattr(getattr(self, "state_journal", None), "_store_for_read", None)
+        if callable(reader):
+            store = reader()
+        if store is not None:
+            journal_mode = str(getattr(store, "journal_mode", "") or "")
+            connection = None
+            opener = getattr(store, "connection", None)
+            if callable(opener):
+                try:
+                    connection = opener()
+                except Exception:  # noqa: BLE001 - a closed store is the answer
+                    connection = None
+            wal_ok = _sqlite_integrity_ok(connection)
+            wal_status = "OK" if wal_ok else "FAILED"
+        detail["wal"] = {"status": wal_status, "journal_mode": journal_mode}
+        _record("wal", wal_ok, "WAL_INTEGRITY_FAILED")
+
+        # -- 3. data directory writability --------------------------------
+        data_dir = self._readiness_data_dir()
+        writable, probe = _dir_writable(data_dir)
+        detail["data_dir"] = {"writable": bool(writable), "probe": probe}
+        _record("data_dir", writable, "DATA_DIR_NOT_WRITABLE")
+
+        # -- 4. IBOR ledger liveness --------------------------------------
+        ledger_store = getattr(getattr(self, "ledger", None), "store", None)
+        ledger_connection = getattr(ledger_store, "_conn", None)
+        if ledger_connection is None and ledger_store is not None:
+            opener = getattr(ledger_store, "connection", None)
+            if callable(opener):
+                try:
+                    ledger_connection = opener()
+                except Exception:  # noqa: BLE001 - a closed ledger is the answer
+                    ledger_connection = None
+        ledger_ok = _sqlite_select_ok(ledger_connection)
+        detail["ledger"] = {
+            "store_present": ledger_store is not None,
+            "select_ok": bool(ledger_ok),
+        }
+        _record("ledger", ledger_ok, "LEDGER_UNAVAILABLE")
+
+        # -- 5. disk headroom ---------------------------------------------
+        disk_target = data_dir
+        while not disk_target.exists() and disk_target.parent != disk_target:
+            disk_target = disk_target.parent
+        try:
+            free_bytes = int(shutil.disk_usage(str(disk_target)).free)
+        except OSError:  # pragma: no cover - unmounted/vanished volume
+            free_bytes = 0
+        disk_ok = free_bytes >= READINESS_DISK_FLOOR_BYTES
+        detail["disk"] = {
+            "free_bytes": free_bytes,
+            "floor_bytes": READINESS_DISK_FLOOR_BYTES,
+        }
+        _record("disk", disk_ok, "DISK_BELOW_FLOOR")
+
+        # -- 6. grounding ledger honesty ----------------------------------
+        # An empty ledger has verified **nothing**.  Reporting ``verified: True``
+        # there was the single most misleading field in the V2.8 payload: it
+        # claimed cryptographic certainty over zero packets.
+        entries = 0
+        verified = False
+        if self.grounding is not None:
+            try:
+                entries = int(len(self.grounding.entries()))
+            except Exception:  # pragma: no cover - defensive
+                entries = 0
+            try:
+                verified = bool(self.grounding.verify_all())
+            except Exception:  # pragma: no cover - defensive
+                verified = False
+        if entries <= 0:
+            grounding_status = "EMPTY"
+        elif verified:
+            grounding_status = "OK"
+        else:
+            grounding_status = "FAILED"
+        detail["grounding"] = {
+            "entries": entries,
+            "verified": bool(entries > 0 and verified),
+            "status": grounding_status,
+        }
+        _record("grounding", grounding_status != "FAILED", "GROUNDING_LEDGER_UNVERIFIED")
+
+        persist_total = journal_errors + saga_errors + alert_errors + settings_errors
+        ok = all(checks.values())
+        return {
+            "ok": bool(ok),
+            "status": "READY" if ok else "DEGRADED",
+            "degraded_reasons": reasons,
+            "checks": checks,
+            "detail": detail,
+            "persist_errors": {
+                "state_journal": journal_errors,
+                "saga": saga_errors,
+                "alert_center": alert_errors,
+                "runtime_settings": settings_errors,
+                "total": persist_total,
+            },
+            "disk_free_bytes": free_bytes,
+            "disk_floor_bytes": READINESS_DISK_FLOOR_BYTES,
+            "grounding": detail["grounding"],
+            "generated_at_ns": time.time_ns(),
+            "law": "sec_009 / sec_010 - readiness is measured, never asserted",
+        }
+
+    def readiness_report(self) -> dict[str, Any]:
+        """Real, non-destructive runtime readiness (``P0-13``).
+
+        Every entry is measured from live state: persistence counters, a WAL
+        ``PRAGMA integrity_check``, a writable-directory round-trip, an IBOR
+        ``SELECT 1``, ``shutil.disk_usage`` headroom and the grounding ledger's
+        own verify verdict.  Nothing here is a constant and nothing here writes
+        to a pristine install.
+
+        A probe that itself raises is reported as one explicit degraded reason,
+        never as an HTTP 500: a health endpoint that crashes is worse than a
+        health endpoint that says "unknown".
+        """
+
+        try:
+            return self._readiness_checks()
+        except Exception as exc:  # pragma: no cover - defensive last resort
+            return {
+                "ok": False,
+                "status": "DEGRADED",
+                "degraded_reasons": ["READINESS_PROBE_FAILED"],
+                "checks": {"readiness_probe": False},
+                "detail": {"error": _public_error_detail("readiness probe failed", exc)},
+                "persist_errors": {"total": None},
+                "generated_at_ns": time.time_ns(),
+                "law": "sec_009 / sec_010 - readiness is measured, never asserted",
+            }
+
     def _extensions_state(self) -> dict[str, Any]:
         """Skills, plugins, MCP tools and Forge status for the Cockpit."""
         skills = self.skills.describe() if self.skills is not None else {}
@@ -2626,7 +3041,7 @@ class ControlPlane(V21ControlPlaneMixin):
             except Exception as exc:  # pragma: no cover - teardown is best effort
                 raise HTTPException(
                     status_code=500,
-                    detail=f"supervisor stop failed: {type(exc).__name__}: {exc}",
+                    detail=_public_error_detail("supervisor stop failed", exc),
                 ) from None
             body = {
                 "action": action,
@@ -3146,7 +3561,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - a bridge failure is a 502, never a 500
             raise HTTPException(
                 status_code=502,
-                detail=f"sandbox dispatch failed: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("sandbox dispatch failed", exc),
             ) from None
 
         body = receipt.to_dict()
@@ -4147,7 +4562,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - a rejected paper order is never a 500
             raise HTTPException(
                 status_code=409,
-                detail=f"paper order rejected: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("paper order rejected", exc),
             ) from None
 
         ratchet = getattr(self.oms, "ratchet", None)
@@ -4312,7 +4727,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - cancel is fail-safe, never a 500
             raise HTTPException(
                 status_code=409,
-                detail=f"cancel rejected: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("cancel rejected", exc),
             ) from None
 
         return {
@@ -4386,7 +4801,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - a burst failure is a 502
             raise HTTPException(
                 status_code=502,
-                detail=f"shadow burst failed: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("shadow burst failed", exc),
             ) from None
 
         required = int(getattr(twin, "required_fills", 30) or 30)
@@ -4462,7 +4877,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - a pricer failure is a 502
             raise HTTPException(
                 status_code=502,
-                detail=f"option pricing failed: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("option pricing failed", exc),
             ) from None
 
         now = time.time_ns()
@@ -4581,7 +4996,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - a scan failure is a 502
             raise HTTPException(
                 status_code=502,
-                detail=f"factor scan failed: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("factor scan failed", exc),
             ) from None
         latency_ms = (time.perf_counter() - started) * 1000.0
         # V2.3: the same measured span, published on the Ring 2 ring buffer.
@@ -4670,7 +5085,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - unreadable skill is a 502
             raise HTTPException(
                 status_code=502,
-                detail=f"skill load failed: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("skill load failed", exc),
             ) from None
         frontmatter: dict[str, Any] = {}
         markdown = str(body or "")
@@ -4724,7 +5139,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - a reconcile failure is a 502
             raise HTTPException(
                 status_code=502,
-                detail=f"reconciliation failed: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("reconciliation failed", exc),
             ) from None
 
         guard = self.guard
@@ -4889,7 +5304,7 @@ class ControlPlane(V21ControlPlaneMixin):
             except Exception as exc:  # noqa: BLE001 - a failed drill is a 502
                 raise HTTPException(
                     status_code=502,
-                    detail=f"chaos drill failed: {type(exc).__name__}: {exc}",
+                    detail=_public_error_detail("chaos drill failed", exc),
                 ) from None
         elapsed_ms = (time.perf_counter() - started) * 1000.0
 
@@ -4964,7 +5379,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - a campaign failure is a 502
             raise HTTPException(
                 status_code=502,
-                detail=f"VOPR campaign failed: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("VOPR campaign failed", exc),
             ) from None
         fault_counts = {
             str(key): int(value) for key, value in (payload.get("fault_counts") or {}).items()
@@ -5025,7 +5440,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - a probe failure is a 502
             raise HTTPException(
                 status_code=502,
-                detail=f"OS tuning audit failed: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("OS tuning audit failed", exc),
             ) from None
         socket_errors = list(sockets.get("errors") or [])
         error_count = int(tuning.get("error_count", 0) or 0) + len(socket_errors)
@@ -5147,7 +5562,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - a cascade failure is a 502
             raise HTTPException(
                 status_code=502,
-                detail=f"contagion cascade failed: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("contagion cascade failed", exc),
             ) from None
         latency_ms = (time.perf_counter() - started) * 1000.0
         features = result.features
@@ -5331,7 +5746,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - a scan failure is a 502
             raise HTTPException(
                 status_code=502,
-                detail=f"committee scan failed: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("committee scan failed", exc),
             ) from None
         candidates = list(getattr(scan, "candidates", ()) or ())
         if not candidates:
@@ -5390,7 +5805,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - a committee failure is a 502
             raise HTTPException(
                 status_code=502,
-                detail=f"committee debate failed: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("committee debate failed", exc),
             ) from None
         elapsed_ms = (time.perf_counter() - started) * 1000.0
 
@@ -5550,7 +5965,7 @@ class ControlPlane(V21ControlPlaneMixin):
             except Exception as exc:  # noqa: BLE001 - registration is a 502
                 raise HTTPException(
                     status_code=502,
-                    detail=f"plugin registration failed: {type(exc).__name__}: {exc}",
+                    detail=_public_error_detail("plugin registration failed", exc),
                 ) from None
         if record is None:
             raise HTTPException(
@@ -5588,7 +6003,7 @@ class ControlPlane(V21ControlPlaneMixin):
         except Exception as exc:  # noqa: BLE001 - forge registration is a 502
             raise HTTPException(
                 status_code=502,
-                detail=f"challenger registration failed: {type(exc).__name__}: {exc}",
+                detail=_public_error_detail("challenger registration failed", exc),
             ) from None
 
         nursery: dict[str, Any] = {}
@@ -5950,7 +6365,8 @@ class ControlPlane(V21ControlPlaneMixin):
         except ValueError as exc:
             # The message names the store/entry only; it never contains a secret.
             raise HTTPException(
-                status_code=500, detail=f"vault rotation aborted: {exc}"
+                status_code=500,
+                detail=_public_error_detail("vault rotation aborted", exc),
             ) from None
 
         # Masks cannot change (plaintext is preserved) but the live slots are
@@ -9302,6 +9718,10 @@ class ControlPlane(V21ControlPlaneMixin):
             }
         if self._autopilot_override is not None:
             snapshot["enabled"] = bool(self._autopilot_override)
+        # V2.8 Pass 3: a swallowed tick failure made a broken tape indistinguishable
+        # from a quiet one.  Both facts are published; neither changes control flow.
+        snapshot["autopilot_errors"] = int(getattr(self, "_autopilot_errors", 0) or 0)
+        snapshot["last_autopilot_error"] = getattr(self, "_last_autopilot_error", None)
         return snapshot
 
     # -- cards ------------------------------------------------------------
@@ -9668,8 +10088,23 @@ class ControlPlane(V21ControlPlaneMixin):
                 ),
                 publish=True,
             )
-        except Exception:  # pragma: no cover - audit is best effort
-            pass
+        except Exception as exc:  # noqa: BLE001 - audit is best effort, never silent
+            # V2.8 Pass 3: this used to be a bare ``pass``.  A kill switch that
+            # reports ``HALTED`` while its audit record never landed is a
+            # compliance failure, so the failure is counted and reported.
+            self._kill_audit_errors = int(getattr(self, "_kill_audit_errors", 0) or 0) + 1
+            self._last_kill_audit_error = _public_error_detail(
+                "kill audit write failed", exc
+            )
+            try:
+                self.alert_center.raise_alert(
+                    code="KILL_SWITCH_AUDIT_FAILED",
+                    severity="WARNING",
+                    source="control_plane.kill",
+                    message=self._last_kill_audit_error,
+                )
+            except Exception:  # pragma: no cover - alerting is non-fatal
+                pass
         report = {
             "status": "HALTED",
             "reason": reason,
@@ -9685,6 +10120,8 @@ class ControlPlane(V21ControlPlaneMixin):
             "flatten": flatten_signed,
             "durable_journal_flushed": durable_flushed,
             "pending_outbox_after": self.outbox.pending_count,
+            "audit_errors": int(getattr(self, "_kill_audit_errors", 0) or 0),
+            "last_audit_error": getattr(self, "_last_kill_audit_error", None),
             "timestamp_ns": time.time_ns(),
         }
         self._kill_report = report
@@ -10178,14 +10615,13 @@ class ControlPlane(V21ControlPlaneMixin):
     def active_streams(self) -> int:
         """Open readers on the typed stream hub (``0`` when all are gone).
 
-        The counter is owned by :meth:`typed_stream` (``/api/v2/stream``): it
-        increments under ``_stream_lock`` before the first frame and decrements
-        in its ``finally``, so a disconnect can never leak a slot.  Reading it
-        through the same lock keeps the published telemetry exact -- never a
-        partially applied increment -- and the ``max(0, ...)`` floor makes a
-        leaked double-release impossible to observe as a negative count.
-        ``ControlPlane.stream`` (the legacy cockpit hub) has never kept this
-        counter and still does not, so a cockpit-only reader leaves it at 0.
+        The counter is owned by :meth:`typed_stream` (``/api/v2/stream``),
+        :meth:`stream` (``/api/v2/cockpit/stream``) and the Ring 3 MCP SSE route:
+        each increments under ``_stream_lock`` before the first frame and
+        decrements in its ``finally``, so a disconnect can never leak a slot.
+        Reading it through the same lock keeps the published telemetry exact --
+        never a partially applied increment -- and the ``max(0, ...)`` floor makes
+        a leaked double-release impossible to observe as a negative count.
         """
 
         lock = getattr(self, "_stream_lock", None)
@@ -10254,6 +10690,11 @@ class ControlPlane(V21ControlPlaneMixin):
                 emitted += 1
             sequence = emitted
             while limit is None or sequence < limit:
+                # V2.8 Pass 3: a graceful shutdown must break every open reader,
+                # or uvicorn waits out its whole graceful budget on a stream that
+                # by design never ends.
+                if self.shutdown_requested():
+                    break
                 frame_type, payload = self._stream_frame(sequence, silo, topic=wanted)
                 encoded = json.dumps(
                     payload, separators=(",", ":"), default=str
@@ -10265,7 +10706,8 @@ class ControlPlane(V21ControlPlaneMixin):
                 sequence += 1
                 if limit is not None and sequence >= limit:
                     break
-                await asyncio.sleep(period)
+                if await self._sleep_or_shutdown(period):
+                    break
         finally:
             with self._stream_lock:
                 self._active_streams = max(0, self._active_streams - 1)
@@ -10306,7 +10748,27 @@ class ControlPlane(V21ControlPlaneMixin):
         )
         importable = bool(getattr(adapter, "importable", False))
         configured = bool(row.get("credential_configured"))
-        clock_skew_ms = int(round(4.0 + 11.0 * _stable_unit(venue, "clock_skew")))
+        # V2.8 Pass 3 (P0-13): this used to be a SHA-256 draw dressed up as a
+        # millisecond measurement (a deterministic 4-15 ms figure keyed on the
+        # venue name).  It reported a healthy skew for every venue on every host,
+        # forever, including on a machine whose clock was hours off.  The honest
+        # answer comes from ``core.clock_health``; with no external clock probe
+        # having run, the value is ``None`` and the status says ``UNMEASURED``
+        # rather than inventing a number.
+        clock_skew_ms: int | None = None
+        clock_source = "UNMEASURED"
+        clock_budget_ms = 250
+        try:
+            from core.clock_health import CLOCK_BUDGET_MS, clock_health
+
+            measured = clock_health()
+            clock_source = str(measured.get("source", "cpu"))
+            clock_budget_ms = int(measured.get("budget_ms", CLOCK_BUDGET_MS))
+            offset = measured.get("offset_ms")
+            clock_skew_ms = int(offset) if offset is not None else None
+        except Exception:  # noqa: BLE001 - an unmeasurable clock is not a number
+            clock_skew_ms = None
+            clock_source = "UNMEASURED"
         order_types = list(_VENUE_ORDER_TYPES.get(venue, ("MARKET", "LIMIT")))
         ready = bool(importable and signing.get("verified"))
         payload = {
@@ -10330,8 +10792,13 @@ class ControlPlane(V21ControlPlaneMixin):
             "signing": {**signing, "dry_run": True},
             "clock_skew": {
                 "venue_skew_ms": clock_skew_ms,
-                "budget_ms": 250,
-                "within_budget": bool(clock_skew_ms <= 250),
+                "host_offset_ms": clock_skew_ms,
+                "status": "MEASURED" if clock_skew_ms is not None else "UNMEASURED",
+                "source": clock_source,
+                "budget_ms": clock_budget_ms,
+                "within_budget": bool(
+                    clock_skew_ms is not None and clock_skew_ms <= clock_budget_ms
+                ),
             },
             "capabilities": {
                 "order_types": order_types,
@@ -10391,28 +10858,42 @@ class ControlPlane(V21ControlPlaneMixin):
         cursor = 0
         bus = self.bus
         first = True
-        while frames is None or sequence < frames:
-            cards: list[dict[str, Any]] = []
-            if bus is not None and hasattr(bus, "replay"):
-                try:
-                    events = bus.replay(STREAM_RING3_COCKPIT, from_sequence=cursor + 1)
-                    for event in events:
-                        payload = dict(event.payload)
-                        payload.setdefault("proof_line", _proof_line(payload))
-                        cards.append(payload)
-                        cursor = int(event.sequence)
-                except Exception:  # pragma: no cover - optional bus
-                    cards = []
-            if first and include_history and not cards:
-                cards = self.recent_cards(limit=20)
-            first = False
-            payload = self.frame(sequence, cards=cards)
-            data = json.dumps(payload, separators=(",", ":"), default=str)
-            yield f"event: cockpit\ndata: {data}\n\n"
-            sequence += 1
-            if frames is not None and sequence >= frames:
-                break
-            await asyncio.sleep(period)
+        # V2.8 Pass 3: this hub is an SSE route too, so it is accounted for
+        # exactly like ``typed_stream``.  Before this, a cockpit-only reader left
+        # ``active_streams()`` at 0 and a shutdown had no way to break the loop.
+        with self._stream_lock:
+            self._active_streams += 1
+        try:
+            while frames is None or sequence < frames:
+                if self.shutdown_requested():
+                    break
+                cards: list[dict[str, Any]] = []
+                if bus is not None and hasattr(bus, "replay"):
+                    try:
+                        events = bus.replay(
+                            STREAM_RING3_COCKPIT, from_sequence=cursor + 1
+                        )
+                        for event in events:
+                            payload = dict(event.payload)
+                            payload.setdefault("proof_line", _proof_line(payload))
+                            cards.append(payload)
+                            cursor = int(event.sequence)
+                    except Exception:  # pragma: no cover - optional bus
+                        cards = []
+                if first and include_history and not cards:
+                    cards = self.recent_cards(limit=20)
+                first = False
+                payload = self.frame(sequence, cards=cards)
+                data = json.dumps(payload, separators=(",", ":"), default=str)
+                yield f"event: cockpit\ndata: {data}\n\n"
+                sequence += 1
+                if frames is not None and sequence >= frames:
+                    break
+                if await self._sleep_or_shutdown(period):
+                    break
+        finally:
+            with self._stream_lock:
+                self._active_streams = max(0, self._active_streams - 1)
 
     # ------------------------------------------------------------------
     # V1.9 -- missions, tranches, clock health and star aggregation
@@ -10625,8 +11106,28 @@ async def autopilot_paper_loop(
                 continue
             try:
                 control.autopilot_tick()
-            except Exception:  # pragma: no cover - the tape must never kill Ring 3
-                pass
+            except asyncio.CancelledError:  # pragma: no cover - shutdown path
+                raise
+            except Exception as exc:  # noqa: BLE001 - the tape must never kill Ring 3
+                # V2.8 Pass 3: this used to be a bare ``pass``, which made a
+                # permanently failing tape look exactly like an idle one.  The
+                # loop still survives (that guarantee is unchanged), but the
+                # failure is now counted, redacted and raised as an alert.
+                control._autopilot_errors = (  # noqa: SLF001 - same module owner
+                    int(getattr(control, "_autopilot_errors", 0) or 0) + 1
+                )
+                control._last_autopilot_error = (  # noqa: SLF001
+                    _public_error_detail("autopilot tick failed", exc)
+                )
+                try:
+                    control.alert_center.raise_alert(  # noqa: SLF001
+                        code="AUTOPILOT_TICK_FAILED",
+                        severity="WARNING",
+                        message=control._last_autopilot_error,  # noqa: SLF001
+                        source="autopilot_paper_loop",
+                    )
+                except Exception:  # pragma: no cover - alerting is non-fatal
+                    pass
             finally:
                 control.release_autopilot_tick()
             rounds += 1
@@ -11086,6 +11587,11 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
+        # V2.8 Pass 3: a restart in the same process must not inherit the
+        # previous lifespan's stop flag, and the flag must be raised *first* on
+        # the way out so every open SSE generator stops before we start waiting
+        # on background tasks.
+        control.clear_shutdown()
         forge = getattr(control, "forge", None)
         forge_task: asyncio.Task[Any] | None = None
         if forge is not None and hasattr(forge, "start_scheduler"):
@@ -11117,6 +11623,10 @@ def create_app(
         try:
             yield
         finally:
+            # V2.8 Pass 3: raise the stop flag before anything else.  Every SSE
+            # generator polls it between frames, so uvicorn's graceful shutdown
+            # no longer waits on a stream that is designed never to end.
+            control.request_shutdown()
             if lifecycle is not None:
                 with contextlib.suppress(Exception):
                     await lifecycle.stop()
@@ -11324,7 +11834,7 @@ def create_app(
         return JSONResponse(status_code=422, content={"detail": detail})
 
     @app.get("/api/v2/cockpit/health")
-    def health() -> dict[str, Any]:
+    def health(response: Response) -> dict[str, Any]:
         rings = control.ring_processes()
         feed = control.feed_state()
         credentials = control.broker_credentials()
@@ -11332,9 +11842,32 @@ def create_app(
             int(entry.get("configured", 0))
             for entry in (credentials.get("silos") or {}).values()
         )
+        # V2.8 Pass 3 (P0-13): ``"ok": True`` used to be a literal.  The health
+        # of the process was therefore never actually checked -- a full disk, a
+        # closed IBOR database or a corrupt WAL still answered 200 {"ok": true}.
+        # It is now computed from ``readiness_report()`` and a failing invariant
+        # is a real HTTP 503 so a load balancer or a Docker HEALTHCHECK evicts
+        # the container instead of routing orders into it.
+        readiness = control.readiness_report()
+        storage_ok = bool(readiness.get("ok", False))
+        system = control.system_status()
+        halted = str(system.get("status", "")).upper() == "HALTED"
+        # An intentional operator HALT (kill switch / frozen silo) is a *healthy*
+        # system that has chosen to stop trading.  It must stay a 200 -- the
+        # emergency surface is how the operator sees the halt -- while a degraded
+        # store is a 503.  Conflating the two would make the kill switch look
+        # like an outage and turn Gate 22 into a failure.
+        if storage_ok:
+            payload_status = "HALTED" if halted else "ARMED"
+            response.status_code = 200
+        else:
+            payload_status = "DEGRADED"
+            response.status_code = 503
         return {
-            "ok": True,
-            "status": control.system_status()["status"],
+            "ok": storage_ok,
+            "status": payload_status,
+            "degraded_reasons": list(readiness.get("degraded_reasons") or []),
+            "readiness": readiness,
             "version": PLATFORM_VERSION,
             "document_id": DOCUMENT_ID,
             "autopilot": control.autopilot_state().get("enabled", False),
@@ -11368,8 +11901,16 @@ def create_app(
     #: V2.3 PART 3: the compact status surface.  Every one of the six previously
     #: missing telemetry fields is published here from real recorded state.
     @app.get("/api/v2/status")
-    def gateway_status(request: Request) -> dict[str, Any]:
+    def gateway_status(request: Request, response: Response) -> dict[str, Any]:
         feed = control.feed_state()
+        # V2.8 Pass 3 (P0-13): the compact status surface now publishes the same
+        # measured readiness verdict as the health probe and answers 503 when a
+        # storage/WAL/ledger/disk invariant has failed.  ``readiness`` carries
+        # check names only -- never a raw filesystem path or a secret.
+        readiness = control.readiness_report()
+        ready = bool(readiness.get("ok", False))
+        if not ready:
+            response.status_code = 503
         # V2.3: reading the MiroFish cascade result IS Ring 2 work, so the
         # status payload measures it instead of reporting a modelled number.
         contagion_started_ns = time.perf_counter_ns()
@@ -11394,6 +11935,12 @@ def create_app(
             # V2.8: real SSE reader count, published so an operator (or a test)
             # can assert the hub drained to ``0`` after the last unsubscribe.
             "active_streams": control.active_streams(),
+            "ok": ready,
+            "readiness": readiness,
+            # Summary counters only: an operator sees *that* a write is failing
+            # without the payload disclosing where the journal lives.
+            "persist_errors": dict(readiness.get("persist_errors") or {}),
+            "degraded_reasons": list(readiness.get("degraded_reasons") or []),
             **telemetry_fields(
                 control,
                 request=request,

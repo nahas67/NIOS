@@ -162,7 +162,13 @@ premium 247.0 bps.
 
 ## Test suite
 
-**45 suites · 0 failures · 0 warnings.** V2.8 Pass 2 (`v4.8.2-V2.8`) is the **security-lockdown
+**46 suites · 0 failures · 0 warnings.** V2.8 Pass 3 (`v4.8.3-V2.8`) is the **honest-health,
+graceful-shutdown, silent-error and buildable-headless-Docker** seal: the health and readiness
+surfaces report only what the process can actually verify instead of a blanket `ok`, `GET
+/api/v2/stream` clients are closed cleanly on shutdown and the open-stream accounting returns to
+zero, failures that were previously swallowed now surface as observable errors, and `docker/` plus
+`docker-compose.yml` build the headless image with `src/`, `dist/assets/` and `package.json` absent.
+Suite 46 proves all of it. V2.8 Pass 2 (`v4.8.2-V2.8`) was the **security-lockdown
 and live-truth** seal: the server binds loopback by default, a fresh install answers
 `401 SETUP_REQUIRED` to every financial/control route until the operator exists, sensitive reads
 need a session, `/docs` is closed, a 1 MiB body ceiling and the hardening headers are enforced in
@@ -171,7 +177,7 @@ blocks SSRF and local-file reads at both the control surface and egress; a `LIVE
 refuses synthetic prices (`SYNTHETIC_DATA_FORBIDDEN_IN_LIVE`); a LIVE silo rejects unregistered
 grounding digests and anchors the circuit band on real spot; and the SEBI 2026 environment gates
 (calendar, 10 OPS, egress allowlist, registered algo id, no raw `MARKET` orders) are wired into the
-orchestrator's firewall. Suite 45 proves all of it. V2.8 Pass 1 (`v4.8.1-V2.8`) is a **durable-money,
+orchestrator's firewall. Suite 45 proves all of it. V2.8 Pass 1 (`v4.8.1-V2.8`) was a **durable-money,
 exact-settlement and fail-closed** release: a live boot owns a crash-safe file-backed IBOR
 (`ibor_ledger.sqlite3`, WAL + `synchronous=FULL`) instead of an in-memory book, never seeds demo
 capital, and rehydrates the exact vault balances, outbox holds and open positions on restart;
@@ -256,6 +262,11 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests -q
 | 39 | `test_v2_3_telemetry_closure_and_ui_split.py` | **V2.3** all six gateway telemetry fields measured and dynamically updating (latency + per-ring p99, `feed_lag_ms` IDLE→LIVE, `pending_intents_count`, `adwin_drift`, `iv_rank_bps`), intentional-null contract, and the zero-JavaScript headless shell (no `src/`, no `dist/assets/`, no `package.json`, zero `<script>` tags) |
 | 40 | `test_v2_4_performance_and_optimization_budgets.py` | **V2.4** end-to-end optimisation budgets: WAL connection profile, thread-local reuse, index-driven hot lookups, incremental document round-trip, pure-ASGI latency middleware, gzip/cache headers, canonical JSON + grounding digest parity, O(1) registries, coalesced SSE frames, and a headless shell that ships zero JavaScript and zero compiled assets |
 | 41 | `test_v2_5_hy4_flash_config_and_live_qa_fixes.py` | **V2.5** `hy4-flash-free` single-model lock (`MODEL_NOT_ALLOWED`), `load_llm_api_config()` free-form parsing with `***last4` redaction, reasoning-content fallback, singular LLM probe alias, and regression coverage for the operator-QA backend defects fixed (no React terminal, no Playwright driver) |
+| 42 | `test_v2_7_surgical_backend_repairs.py` | **V2.7** surgical repair of 33 audited defects: MCP JSON-RPC surface closed behind a real session, body-inspecting pure-ASGI CSRF guard, authenticated live-login pre-flight, LIVE risk knobs reaching `SmartOMS` / `PostMortemRecorder`, and the Ring 0 money / OMS / calendar / saga / connector fixes |
+| 43 | `test_v2_8_temp_cleanup_seam_hardening_and_soak.py` | **V2.8** operational hardening, seam audit and headless soak: deterministic temp-workspace teardown, 64 KiB `/api/v2/mcp/call` cap, zero-buffering SSE, profit-split conservation with idempotent compensation, LLM URL normalization, multi-thread WAL write safety and crash-restart rehydration |
+| 44 | `test_v2_8_pass1_money_custody_and_interlocks.py` | **V2.8 Pass 1** durable IBOR and durable idempotency, exact `Decimal` `to_micros` parity, exact partial fills, honest custody compensation, fail-closed tranche / margin / halt interlocks |
+| 45 | `test_v2_8_pass2_security_truth_and_sebi.py` | **V2.8 Pass 2** security lockdown, SSRF / local-file read block, live market-data truth, registered grounding digests, SEBI 2026 firewall wiring |
+| 46 | `test_v2_8_pass3_health_shutdown_and_docker.py` | **V2.8 Pass 3** honest health/readiness probes (`P0-13`), graceful SSE shutdown & stream accounting, silent-error closure, buildable pure-headless Docker (`P0-14`) |
 
 
 With `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, `pytest` is the only plugin loaded, so the result is
@@ -599,7 +610,7 @@ ring1_spinal/              zero-GC hot path + feed adapters
 ring2_brain/               quant/ truth/ mirofish/ cognition/
 ring3_cockpit/             gateway/ ui/openalgo_shell/
 specs/                     TLA+ models: KillSwitch, OrderLifecycle, Outbox, Reconciliation
-tests/                     44 headless backend suites
+tests/                     46 headless backend suites
 scripts/run_nios.py        smoke test + unified server
 scripts/headless_backend_soak.py  concurrency / idempotency / crash-restart soak
 scripts/nios_port_check.py free-port resolver (--scan 8000 8010)

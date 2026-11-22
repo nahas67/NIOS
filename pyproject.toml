@@ -1,8 +1,19 @@
+[project]
+name = "nios"
+version = "4.8.3"
+description = "NIOS four-ring air-gapped trading system - pure headless backend"
+requires-python = ">=3.12"
+dynamic = ["dependencies"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.lock.txt"]}
+
 # NIOS build / test configuration.
 #
-# This file intentionally declares only tool configuration. NIOS is executed
-# straight from the repository root (`python scripts/run_nios.py`), not installed
-# as a distribution, so no build backend is declared.
+# NIOS is executed straight from the repository root
+# (`python scripts/run_nios.py`), not installed as a distribution.  The runtime
+# dependency set lives in requirements.lock.txt (pinned) and is wired into the
+# [project] table above; no separate requirements list is duplicated here.
 
 [tool.pytest.ini_options]
 minversion = "8.0"

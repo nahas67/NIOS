@@ -1,11 +1,53 @@
-.git
+# NIOS build context exclusions -- the image receives production Python code
+# only.  Never let credentials, runtime state, tests or donor binaries in.
+
+# Version control
+.git/
 .gitignore
-.pytest_cache
-.ruff_cache
-**/__pycache__
-**/*.pyc
-**/node_modules
-_donor_staging
-ring3_cockpit/ui/openalgo_shell/dist
-tests
-specs
+
+# Secrets and operator custody
+.env
+.env.*
+operator_vault/
+**/.secrets/
+**/.broker_secrets/
+**/*.pem
+**/*.key
+
+# Runtime state and local workspaces
+data/
+.nios/
+*.log
+
+# Tests and specs are not shipped in the runtime image
+tests/
+specs/
+
+# Donor harvest staging -- reference only, never imported at runtime
+_donor_staging/
+
+# Python caches / bytecode / tooling
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Dead non-Python donor subtrees: C extensions, vendored DLLs and Rust crates
+# are never imported by the backend and dominate the build context.
+ring0_vault/silos/fx_mt5/vnpy_ctp/
+ring0_vault/silos/fx_mt5/vnpy_mt5/Libraries/
+ring0_vault/kernel/nautilus/crates/
+
+# Node leftovers. The headless status document in
+# ring3_cockpit/ui/openalgo_shell/dist (index.html + headless-manifest.json) IS
+# served by the gateway, so only the build inputs are excluded.
+**/node_modules/
+ring3_cockpit/ui/openalgo_shell/src/
+ring3_cockpit/ui/openalgo_shell/dist/assets/
